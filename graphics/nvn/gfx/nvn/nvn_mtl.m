@@ -12846,6 +12846,8 @@ static void *tex_by_id_ptr(int tid) {   // Caller holds g_rmu
         NSUInteger s0 = extent.layer;
         NSUInteger ns = base.textureType == MTLTextureType3D ? 1 : (r.v.set_layers && r.v.nlayers ? r.v.nlayers : base.arrayLength * (base.textureType == MTLTextureTypeCube || base.textureType == MTLTextureTypeCubeArray ? 6 : 1) - s0);
         MTLTextureType tt = r.v.set_target ? ttype(r.v.target, base.textureType) : base.textureType;
+        // A non-array cubemap always exposes six faces (Ryujinx TextureCreateInfo.GetLayers).
+        if (tt == MTLTextureTypeCube) ns = 6;
         if (tt == MTLTextureType2D && ns > 1) ns = 1;
         // #199 a view whose target and layers do not fit the texture (FIFA 22 Legacy: a cube view over a one-layer 2D texture): Metal asserts and ends the process
         //   (newSliceRange.length(1) must be a multiple of (6)). Ryujinx binds nothing for a target of other dimensions (Texture.GetTargetTexture returns null), the slot reads 0: the same here
