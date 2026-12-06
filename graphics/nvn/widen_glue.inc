@@ -370,7 +370,7 @@ static uint32_t wd_tex_h(const tex_t *t) {
 // 运行中换屏（10-27 Duo 合上切外屏 1.455、展开回内屏 1.422；维护者：宽屏坚持原生满屏，换了屏按新比例出图、不留边不裁边）：原生层屏幕宽 / 高变了（s2a_screen_gen）
 //   就在这里（开渲染遍前、没有开着的遍）换核心比例——核心换一份帧状态（贴图登记全清、K / Ky 重定），这里清掉登记表与出数 / 绑定缓存；之后每个渲染目标用到时按新尺寸
 //   重新登记，把新请求交给 tex_widen；现有存储只增容量，不随较小请求缩容（尺寸契约分别保留请求和实际容量）。
-//   新比例不用放宽时（换到 16:9 屏）仍交原游戏尺寸请求（g_wd_restore），不改变只增容量策略。S2A_REASPECT_AT=<上屏帧>:<宽>x<高>[,…]：Mac 上到这一帧模拟换屏（测试用）
+//   Revert to 16:9 (g_wd_restore): storages grown for the widen go back to the game size with their centre region (wd_reaspect_to, tex_shrink_native). S2A_REASPECT_AT=<上屏帧>:<宽>x<高>[,…]：Mac 上到这一帧模拟换屏（测试用）
 static unsigned g_wd_gen; static int g_wd_restore; static uint64_t g_wd_reaspects;
 int s2a_nvn_reaspect_ok(void) { return g_wd >= 0; }   // graphics/nvn/host_adapt.m：NVN 直连的宽屏核心已起会话（Vulkan / GL 直连从不走这里，换屏时它们不改比例）
 static void wd_reaspect_sim(void) {
@@ -379,25 +379,38 @@ static void wd_reaspect_sim(void) {
         while (e && *e && n < 8) { unsigned long long f; int w, h, k = 0; if (sscanf(e, "%llu:%dx%d%n", &f, &w, &h, &k) != 3) break; at[n].f = f; at[n].w = w; at[n].h = h; n++; e += k; if (*e == ',') e++; } }
     for (int i = 0; i < n; i++) if (at[i].f && g_wd_frame >= at[i].f) { s2a_screen_switch(at[i].w, at[i].h); at[i].f = 0; }
 }
+static void wd_reaspect_to(int sw, int sh);
 static void wd_reaspect(void) {
     wd_reaspect_sim();
     unsigned gen = s2a_screen_gen(); if (gen == g_wd_gen || g_wd < 0) return;
+    g_wd_gen = gen; wd_reaspect_to(s2a_screen_w(), s2a_screen_h());
+}
+// Applies a screen change to the widen core and this layer's tables (graphics/nvn/tests/t_nvn_wdrevert.m calls it directly)
+static void wd_reaspect_to(int sw, int sh) {
     pthread_mutex_lock(&g_wd_mu);
-    int was = g_wd, m = s2a_widen_reaspect(s2a_screen_w(), s2a_screen_h());
+    int was = g_wd, m = s2a_widen_reaspect(sw, sh);
     memset(g_wd_t, 0, sizeof g_wd_t); g_wd_nt = 0;
     memset(g_wd_last, 0, sizeof g_wd_last); memset(g_wd_b, 0, sizeof g_wd_b); memset(g_wd_bound, 0, sizeof g_wd_bound); memset(g_wd_had, 1, sizeof g_wd_had);
     g_wd_c0 = 0; g_wd_d0 = ~0ull;
     if (m != S2A_WIDEN_OFF && !g_wd_sh) { g_wd_sh = s2a_widen_shader(0, NULL, 0); g_wd_sh_push = s2a_widen_shader(0, NULL, S2A_WIDEN_SH_PUSH); }
     g_wd = m == S2A_WIDEN_OFF ? 0 : m; g_wd_restore = was > 0 && g_wd == 0;
     pthread_mutex_unlock(&g_wd_mu);
-    g_wd_gen = gen; g_wd_reaspects++; g_args_dirty[0] = g_args_dirty[1] = 1;
-    MLOG("S2Arm widen: screen changed to %dx%d at present %llu: core mode %d → %d, k %.4f ky %.4f; widened render targets are rebuilt at the new size as they are next used",
-         s2a_screen_w(), s2a_screen_h(), (unsigned long long)g_wd_frame, was, m, s2a_widen_k(), s2a_widen_ky());
+    g_wd_reaspects++; g_args_dirty[0] = g_args_dirty[1] = 1;
+    // Revert to 16:9 (core Off; 12-06 Bayonetta 2 Duo cutscene, 90-row bands): with the core off nothing maps viewports or sampling any more, so
+    //   (1) the per-draw 16:9 sampling remap must not stay at the last widened draw's value (wd_draw is no longer called to update it; uvx_fill only reads the flag), and
+    //   (2) every storage grown for the widen goes back to the game size, keeping its centre region (tex_shrink_native). Screen changes that keep the widen on
+    //   (Duo fold 1.455 / unfold 1.422) still only grow storages.
+    int shrunk = 0;
+    if (g_wd_restore) { if (g_wd_uvx || g_wd_uvext != 0) { g_wd_uvx = 0; g_wd_uvext = 0; } shrunk = tex_shrink_grown(); }
+    MLOG("S2Arm widen: screen changed to %dx%d at present %llu: core mode %d → %d, k %.4f ky %.4f; %s",
+         sw, sh, (unsigned long long)g_wd_frame, was, m, s2a_widen_k(), s2a_widen_ky(),
+         g_wd_restore ? "back to 16:9: storages grown for the widen go back to the game size (centre region kept)" : "widened render targets are rebuilt at the new size as they are next used");
+    if (g_wd_restore) MLOG("S2Arm widen: revert to 16:9 shrank %d storages", shrunk);
 }
 static void wd_widen_rts(void) {
     wd_reaspect();
-    if (g_wd <= 0) {
-        if (g_wd_restore) for (int i = -1; i < R.rt.n && i < 8; i++) { const tex_t *t = i < 0 ? R.rt.depth : R.rt.color[i]; if (t) tex_widen(t, t->d.width, t->d.height); }   // 换到 16:9 屏：交原尺寸请求，保留容量
+    if (g_wd <= 0) {   // back to 16:9: a target still larger than the game (not in the grown list) goes back to the game size as its pass opens
+        if (g_wd_restore) for (int i = -1; i < R.rt.n && i < 8; i++) { const tex_t *t = i < 0 ? R.rt.depth : R.rt.color[i]; if (t) tex_shrink_native(t); }
         return;
     }
     for (int i = -1; i < R.rt.n && i < 8; i++) {
