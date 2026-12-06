@@ -433,6 +433,9 @@ static void wd_reaspect_to(int sw, int sh) {
     g_wd = m == S2A_WIDEN_OFF ? 0 : m; g_wd_restore = (was > 0 || g_wd_restore) && g_wd == 0;
     pthread_mutex_unlock(&g_wd_mu);
     g_wd_reaspects++; g_args_dirty[0] = g_args_dirty[1] = 1;
+    // Back to 16:9 (core off): wd_draw no longer runs, so the per-draw 16:9 sampling remap would keep the last widened draw's value and uvx_fill would read the centre rows
+    //   of a game-size storage (12-06 title 01007960049A0000 Duo cutscene, picture shifting 90 rows per pass; t_nvn_wdrevert ②)
+    if (g_wd_restore) { g_wd_uvx = 0; g_wd_uvext = 0; }
     MLOG("S2Arm widen: screen changed to %dx%d at present %llu: core mode %d → %d, k %.4f ky %.4f; render targets are refitted to the new size as they are next used",
          sw, sh, (unsigned long long)g_wd_frame, was, m, s2a_widen_k(), s2a_widen_ky());
 }
