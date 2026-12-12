@@ -288,5 +288,7 @@ final class NativeBridge {
      *  路径按标准 UTF-8 字节传（文件名可能带补充平面字符，JNI modified UTF-8 不行）；img 为 null = 还没找到 .img。
      *  返回标准 UTF-8「码\t游戏号\t原因」，码见 TwoFileImport.Code；不带游戏运行时的诊断库返回 format_unsupported。 */
     static native byte[] stageS2arm(byte[] s2arm, byte[] img, byte[] stageDir, String hostAbi, String rewriterId);
+    static native void configureHudCapture(boolean enabled, float[] uvRects4, int count, int tilePx, int strideFrames);
+    static native long pollHudIcons(long lastSeq, java.nio.ByteBuffer dstRgba);
+    static native int readD3SkillCooldowns(int[] out30);
 }
-

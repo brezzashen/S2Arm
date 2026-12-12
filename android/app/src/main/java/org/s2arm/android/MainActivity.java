@@ -41,6 +41,11 @@ public class MainActivity extends Activity
     private boolean touchLog;           // debug: log every change of the published input
     private TouchLayoutStore touchLayouts;   // the player's layout for this game (P11)
     private LinearLayout touchEditBar;       // Save / Default / Cancel while dragging controls
+    private LinearLayout d3EditBar;          // Dark-gold floating toolbar for Diablo III ARPG layout editor
+    private static final String PREF_D3_ARPG_TOUCH = "d3ArpgTouch";
+    private boolean d3Title;
+    private D3TuningConfig d3Tuning;
+    private final int[] d3InputBuf = new int[5];
     private InGameButtons ingameButtons;     // 游戏局：左上角齿轮 + 报修钮（同 iOS vpad.m _gear / _reportBtn）
     // 手柄长按「+」1.5 秒开同一个菜单（同 iOS controller.m menu_hold_check → diag.m s2a_diag_menu_hold）；按下照常发给游戏
     private final Runnable startHold = this::showTouchMenu;
@@ -290,7 +295,15 @@ public class MainActivity extends Activity
             touchPad = new TouchPadView(this, new TouchPadView.Listener() {
                 @Override public void onTouchPad(boolean fromInputEvent) { publishInput(fromInputEvent); }
                 @Override public void onTouchMenu() { showTouchMenu(); }
+                @Override public void onD3LayoutEditRequested() { beginD3LayoutEdit(); }
             });
+            d3Title = D3HudProfile.TITLE_ID.equals(getIntent().getStringExtra(GameActivity.TITLE_EXTRA));
+            if (d3Title) {
+                d3Tuning = D3TuningConfig.loadOrCreateDefault();
+                touchPad.applyD3Tuning(d3Tuning);
+                boolean arpgOn = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_D3_ARPG_TOUCH, true);
+                touchPad.setD3ArpgEnabled(arpgOn);
+            }
             root.addView(touchPad, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
             if (gameMode) {   // 屏上的菜单入口（四指长按 / 长按「+」之外）：压在虚拟手柄上面，加载页照旧盖住它
@@ -871,6 +884,7 @@ public class MainActivity extends Activity
         // A rejected cold-start configuration never owns a native game host.
         // Do not acquire the game storage lease for a session that cannot start.
         if (!runtimeLoaded || (gameMode && host == 0)) return;
+        if (touchPad != null) touchPad.onActivityResume();
         markSession(true);
         if (gameMode && !gameStopping && gameAudioFocus != null) gameAudioFocus.resume();
         hostKeyboard.resume();
@@ -1380,6 +1394,12 @@ public class MainActivity extends Activity
     // 返回先关最上层（12-05）：正在编辑触屏按键位置时按返回 = 取消编辑（同编辑栏「取消」），不结束游戏；
     //   对话框（金手指、触屏菜单、报修）有自己的窗口，返回先落在对话框上，不会到这里
     private void onGameBack() {
+        if (touchPad != null && touchPad.isD3LayoutEditing()) {
+            D3ArpgOverlayController ctl = touchPad.d3ArpgController();
+            if (ctl != null) ctl.cancelLayoutEdit();
+            endD3LayoutEdit();
+            return;
+        }
         if (touchPad != null && touchPad.editing()) { endTouchEdit(); loadTouchLayout(); return; }
         if (gameStopping) return;
         if (!backExitGuard.onBack(android.os.SystemClock.elapsedRealtime())) {
@@ -1402,8 +1422,11 @@ public class MainActivity extends Activity
     }
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if (!focused) clearInput();
-        else applyGameWindow();
+        if (!focused) clearTransientInput();
+        else {
+            applyGameWindow();
+            if (resumed && touchPad != null) touchPad.onActivityResume();
+        }
     }
 
     // Only the foreground game owns immersive presentation and the screen-awake
@@ -1514,7 +1537,35 @@ public class MainActivity extends Activity
         java.util.List<Runnable> actions = new java.util.ArrayList<>();   // null = 只显示、不可点（预热行）
         String warm = warmLine();   // 第一行、置灰；菜单开着时每秒刷新，编完且首遇为 0 就删掉这一行（见下面 tick）
         if (warm != null) { labels.add(warm); actions.add(null); }
-        labels.add(getString(R.string.touch_menu_edit_positions)); actions.add(this::beginTouchEdit);
+        if (d3Title) {
+            boolean arpgOn = touchPad.isD3ArpgEnabled();
+            if (arpgOn && touchPad.d3ArpgController() != null) {
+                labels.add("编辑暗黑3 ARPG 键位（网格对齐/整组/单键）");
+                actions.add(this::beginD3LayoutEdit);
+            }
+            labels.add(arpgOn ? "切换为经典 Switch 手柄键位" : "启用暗黑3 ARPG 原生触控布局");
+            actions.add(() -> {
+                boolean next = !touchPad.isD3ArpgEnabled();
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_D3_ARPG_TOUCH, next).apply();
+                touchPad.setD3ArpgEnabled(next);
+            });
+            if (arpgOn && touchPad.d3ArpgController() != null) {
+                D3ArpgOverlayController ctl = touchPad.d3ArpgController();
+                int mode = ctl.getMode();
+                if (mode == D3ArpgTouchState.MODE_AUTO) {
+                    labels.add(ctl.isCombatMode() ? "ARPG 手动锁定菜单态" : "ARPG 手动锁定战斗态");
+                    actions.add(() -> ctl.setMode(ctl.isCombatMode()
+                        ? D3ArpgTouchState.MODE_MENU : D3ArpgTouchState.MODE_COMBAT));
+                } else {
+                    String locked = mode == D3ArpgTouchState.MODE_COMBAT ? "战斗" : "菜单";
+                    labels.add("ARPG 恢复自动切换（当前锁定" + locked + "态）");
+                    actions.add(() -> ctl.setMode(D3ArpgTouchState.MODE_AUTO));
+                }
+            }
+        }
+        if (!touchPad.isD3ArpgEnabled()) {
+            labels.add(getString(R.string.touch_menu_edit_positions)); actions.add(this::beginTouchEdit);
+        }
         labels.add(getString(R.string.touch_appearance_opacity)); actions.add(this::showTouchOpacity);
         // 接了手柄时虚拟手柄自动收起；玩家随时能叫回来或收起（不替玩家决定，本局有效）
         boolean padShown = touchPad.controlsVisible();
@@ -1797,6 +1848,157 @@ public class MainActivity extends Activity
         touchEditBar.setLayoutParams(lp);
     }
 
+    private void beginD3LayoutEdit() {
+        if (touchPad == null || !touchPad.isD3ArpgEnabled() || touchPad.d3ArpgController() == null || d3EditBar != null) return;
+        D3ArpgOverlayController ctl = touchPad.d3ArpgController();
+        float dp = getResources().getDisplayMetrics().density;
+
+        d3EditBar = new LinearLayout(this);
+        d3EditBar.setOrientation(LinearLayout.VERTICAL);
+        android.graphics.drawable.GradientDrawable barBg = new android.graphics.drawable.GradientDrawable();
+        barBg.setColor(0xE214100C);
+        barBg.setCornerRadius(12f * dp);
+        barBg.setStroke(Math.max(1, Math.round(1.2f * dp)), 0xC8B88E40);
+        d3EditBar.setBackground(barBg);
+        int padH = Math.round(10f * dp);
+        int padV = Math.round(6f * dp);
+        d3EditBar.setPadding(padH, padV, padH, padV);
+
+        TextView statusLine = new TextView(this);
+        statusLine.setTextColor(0xFFF6DE9B);
+        statusLine.setTextSize(11.5f);
+        statusLine.setGravity(android.view.Gravity.CENTER);
+        statusLine.setSingleLine(true);
+        statusLine.setPadding(Math.round(4f * dp), 0, Math.round(4f * dp), Math.round(5f * dp));
+        d3EditBar.addView(statusLine);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        d3EditBar.addView(btnRow);
+
+        TextView groupBtn = makeD3EditorChip("整组", dp, true, false);
+        TextView modeBtn  = makeD3EditorChip("战斗态", dp, false, false);
+        TextView snapBtn  = makeD3EditorChip("吸附:开", dp, true, false);
+        TextView minusBtn = makeD3EditorChip("缩小 -", dp, false, false);
+        TextView plusBtn  = makeD3EditorChip("放大 +", dp, false, false);
+        TextView resetBtn = makeD3EditorChip("重置默认", dp, false, false);
+        TextView cancelBtn = makeD3EditorChip("取消", dp, false, false);
+        TextView saveBtn  = makeD3EditorChip("保存", dp, false, true);
+
+        groupBtn.setOnClickListener(v -> ctl.setEditorGroupMode(!ctl.isEditorGroupMode()));
+        modeBtn.setOnClickListener(v -> ctl.setEditorCombatMode(!ctl.isEditorCombatMode()));
+        snapBtn.setOnClickListener(v -> ctl.setEditorSnapEnabled(!ctl.isEditorSnapEnabled()));
+        minusBtn.setOnClickListener(v -> ctl.adjustEditorScale(-0.05f));
+        plusBtn.setOnClickListener(v -> ctl.adjustEditorScale(+0.05f));
+        resetBtn.setOnClickListener(v -> {
+            ctl.resetEditorCurrentMode();
+            android.widget.Toast.makeText(this,
+                ctl.isEditorCombatMode() ? "已重置战斗态默认键位（点击保存生效）" : "已重置菜单态默认键位（点击保存生效）",
+                android.widget.Toast.LENGTH_SHORT).show();
+        });
+        cancelBtn.setOnClickListener(v -> {
+            ctl.cancelLayoutEdit();
+            endD3LayoutEdit();
+        });
+        saveBtn.setOnClickListener(v -> {
+            boolean extSynced = ctl.saveAndFinishLayoutEdit();
+            endD3LayoutEdit();
+            android.widget.Toast.makeText(this,
+                extSynced ? "键位已保存（本机 + 外部 JSON 已同步）" : "键位已保存（本机配置）",
+                android.widget.Toast.LENGTH_SHORT).show();
+        });
+
+        TextView[] chips = {groupBtn, modeBtn, snapBtn, minusBtn, plusBtn, resetBtn, cancelBtn, saveBtn};
+        int chipGap = Math.round(5f * dp);
+        for (int i = 0; i < chips.length; i++) {
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            if (i > 0) clp.leftMargin = chipGap;
+            btnRow.addView(chips[i], clp);
+        }
+
+        touchPad.setD3EditorUiListener(new D3ArpgOverlayController.EditorListener() {
+            @Override public void onEditorStateChanged(String selectionText, boolean editCombatMode,
+                                                       boolean groupMode, boolean snapEnabled, float scale) {
+                groupBtn.setText(groupMode ? "整组" : "单键");
+                styleD3EditorChip(groupBtn, dp, groupMode, false);
+                modeBtn.setText(editCombatMode ? "战斗态" : "菜单态");
+                styleD3EditorChip(modeBtn, dp, !editCombatMode, false);
+                snapBtn.setText(snapEnabled ? "吸附:开" : "吸附:关");
+                styleD3EditorChip(snapBtn, dp, snapEnabled, false);
+                statusLine.setText((editCombatMode ? "战斗态" : "菜单态")
+                    + " · " + (groupMode ? "整组" : "单键")
+                    + " · " + (snapEnabled ? "8dp吸附" : "自由")
+                    + "  |  " + selectionText);
+            }
+            @Override public void onEditorDragStateChanged(boolean dragging) {
+                if (d3EditBar != null) {
+                    d3EditBar.setAlpha(dragging ? 0.18f : 1.0f);
+                }
+            }
+        });
+
+        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL);
+        barLp.topMargin = windowInsets[1] + Math.round(8f * dp);
+        root.addView(d3EditBar, barLp);
+
+        ctl.beginLayoutEdit();
+        updateTouchPad();
+        publishInput(false);
+    }
+
+    private void endD3LayoutEdit() {
+        if (d3EditBar != null) {
+            root.removeView(d3EditBar);
+            d3EditBar = null;
+        }
+        if (touchPad != null) {
+            touchPad.setD3EditorUiListener(null);
+        }
+        updateTouchPad();
+        publishInput(false);
+    }
+
+    private TextView makeD3EditorChip(String text, float dp, boolean active, boolean primary) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(12f);
+        tv.setGravity(android.view.Gravity.CENTER);
+        tv.setSingleLine(true);
+        tv.setClickable(true);
+        int ph = Math.round(9f * dp);
+        int pv = Math.round(6f * dp);
+        tv.setPadding(ph, pv, ph, pv);
+        styleD3EditorChip(tv, dp, active, primary);
+        return tv;
+    }
+
+    private static void styleD3EditorChip(TextView tv, float dp, boolean active, boolean primary) {
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setCornerRadius(7f * dp);
+        int strokePx = Math.max(1, Math.round(1f * dp));
+        if (primary) {
+            bg.setColor(0xE88F6722);
+            bg.setStroke(strokePx, 0xFFFCE298);
+            tv.setTextColor(0xFFFFF7DE);
+            tv.setTypeface(null, android.graphics.Typeface.BOLD);
+        } else if (active) {
+            bg.setColor(0xD83D2E16);
+            bg.setStroke(strokePx, 0xFFE3BC63);
+            tv.setTextColor(0xFFFBE5A6);
+            tv.setTypeface(null, android.graphics.Typeface.BOLD);
+        } else {
+            bg.setColor(0xCC221E1A);
+            bg.setStroke(strokePx, 0x888F7A54);
+            tv.setTextColor(0xFFE0D4BC);
+            tv.setTypeface(null, android.graphics.Typeface.NORMAL);
+        }
+        tv.setBackground(bg);
+    }
+
     private void endTouchEdit() {
         if (touchEditBar != null) root.removeView(touchEditBar);
         touchEditBar = null;
@@ -1883,10 +2085,16 @@ public class MainActivity extends Activity
         status.setText(getString(R.string.capability_status, capabilities, result));
         tryStartGame();
     }
+    private void clearTransientInput() {
+        gamepad.reset();
+        if (root != null) root.removeCallbacks(startHold);
+        if (touchPad != null) touchPad.release();   // releases touches without detaching D3 HUD polling
+        else publishInput();
+    }
     private void clearInput() {
         gamepad.reset();
         if (root != null) root.removeCallbacks(startHold);   // 「+」的抬起可能送不到这里（失焦 / 进后台）：长按不再算数
-        if (touchPad != null) touchPad.release();   // publishes
+        if (touchPad != null) touchPad.onActivityPause();   // publishes
         else publishInput();
     }
     private static long magnitude(int x, int y) { return (long) x * x + (long) y * y; }
@@ -1895,10 +2103,16 @@ public class MainActivity extends Activity
     private void publishInput(boolean fromInputEvent) {
         int buttons = gamepad.buttons(), lx = gamepad.leftX(), ly = gamepad.leftY(), rx = gamepad.rightX(), ry = gamepad.rightY();
         if (touchPad != null && touchPad.getVisibility() == android.view.View.VISIBLE) {
-            TouchPad t = touchPad.pad();
-            buttons |= t.buttons();
-            if (magnitude(t.leftX(), t.leftY()) > magnitude(lx, ly)) { lx = t.leftX(); ly = t.leftY(); }
-            if (magnitude(t.rightX(), t.rightY()) > magnitude(rx, ry)) { rx = t.rightX(); ry = t.rightY(); }
+            if (touchPad.readD3Input(d3InputBuf)) {
+                buttons |= d3InputBuf[0];
+                if (magnitude(d3InputBuf[1], d3InputBuf[2]) > magnitude(lx, ly)) { lx = d3InputBuf[1]; ly = d3InputBuf[2]; }
+                if (magnitude(d3InputBuf[3], d3InputBuf[4]) > magnitude(rx, ry)) { rx = d3InputBuf[3]; ry = d3InputBuf[4]; }
+            } else {
+                TouchPad t = touchPad.pad();
+                buttons |= t.buttons();
+                if (magnitude(t.leftX(), t.leftY()) > magnitude(lx, ly)) { lx = t.leftX(); ly = t.leftY(); }
+                if (magnitude(t.rightX(), t.rightY()) > magnitude(rx, ry)) { rx = t.rightX(); ry = t.rightY(); }
+            }
         }
         if (touchLog) {
             if (fromInputEvent && touchPad != null)

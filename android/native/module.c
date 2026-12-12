@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -24,6 +25,203 @@ int s2a_key_page_writable(module_t *m) {
     return mprotect(m->base + m->key_page_off, m->key_page_size, PROT_READ | PROT_WRITE);
 }
 #endif
+#if defined(__ANDROID__)
+#include <android/log.h>
+
+// Diablo III: Eternal Collection (2.7.7.92380, build 2607a74f5df7754cc0357b5df7e49693)
+// HUD & cooldown hooks for the ARPG touch skill overlay (strictly opcode-verified; no-op on other titles):
+//   1) Minimap reposition (S2A_D3_MINIMAP_TOP_RIGHT, default on):
+//      Moves solo minimap anchor to top-right so it clears the right-thumb skill arc.
+//   2) Native 60Hz Cooldown + Switch Button Map Read-Only Hook (S2A_D3_NATIVE_COOLDOWN, default on):
+//      Hooks ConsoleHotbar::UpdateSkills @ 0x417cd8 & Potion @ 0x41853c via cave @ 0xc72dc0..0xc72ec0
+//      to expose 60Hz cooldown ticks and Switch button_enum/hud_slot mappings to the touch overlay.
+//   3) Clean Hotbar Icons (S2A_D3_CLEAN_HOTBAR_ICONS, default on):
+//      Hides bottom-left .KeyBinding / .SkillCooldownCover / .CooldownSpark overlays so Vulkan HUD
+//      capture samples unobstructed 1:1 full-circle skill artwork for single-layer 60Hz rendering.
+struct s2a_d3_cd_slot {
+    uint32_t start_tick;   // +0:  UI_CooldownProgress + 0x1cc
+    uint32_t end_tick;     // +4:  UI_CooldownProgress + 0x1d0
+    uint32_t cur_tick;     // +8:  GetCurrentGameTick() @ 0x41940 (60 ticks/sec)
+    int32_t  power_sno;    // +12: UI_SkillButton + 0x4fc (or 1 for Potion)
+    int32_t  button_enum;  // +16: 0=A, 1=B, 2=Y, 3=X, 6=ZL, 7=ZR, -2=Potion
+    int32_t  hud_slot;     // +20: ConsoleHotbar loop index 0..5, or 6 for Potion
+    uint32_t seq;          // +24: monotonic update counter
+    uint32_t _pad;         // +28
+};
+struct s2a_d3_cd_shm {
+    struct s2a_d3_cd_slot slots[8]; // +0..+255
+    uint32_t frame_seq;             // +256
+    uint32_t last_cur_tick;         // +260
+};
+static volatile struct s2a_d3_cd_shm g_d3_cd_shm;
+static uint32_t g_d3_cd_last_seen_seq = 0;
+static uint64_t g_d3_cd_last_seen_ms = 0;
+
+static uint64_t d3_cd_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static int d3_btn_enum_to_logical(int32_t btn) {
+    switch (btn) {
+        case 0:  return 0; // SLOT_SKILL_A
+        case 1:  return 1; // SLOT_SKILL_B
+        case 2:  return 3; // SLOT_SKILL_Y (Switch left face)
+        case 3:  return 2; // SLOT_SKILL_X (Switch top face)
+        case 6:  return 4; // SLOT_SKILL_ZL
+        case 7:  return 5; // SLOT_SKILL_ZR
+        case -2: return 6; // SLOT_POTION_R
+        default: return -1;
+    }
+}
+
+__attribute__((visibility("default")))
+int s2a_d3_read_skill_cooldowns(int32_t out[30]) {
+    if (!out) return 0;
+    for (int s = 0; s < 7; s++) {
+        out[s * 4 + 0] = 0;
+        out[s * 4 + 1] = 0;
+        out[s * 4 + 2] = -1;
+        out[s * 4 + 3] = -1;
+    }
+    out[28] = 0;
+    out[29] = 0;
+
+    uint32_t seq0 = g_d3_cd_shm.frame_seq;
+    if (seq0 == 0) return 0;
+    uint64_t now_ms = d3_cd_mono_ms();
+    if (seq0 != g_d3_cd_last_seen_seq) {
+        g_d3_cd_last_seen_seq = seq0;
+        g_d3_cd_last_seen_ms = now_ms;
+    } else if (now_ms > g_d3_cd_last_seen_ms + 450ULL) {
+        return 0;
+    }
+
+    struct s2a_d3_cd_shm snap;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        uint32_t a = __atomic_load_n(&g_d3_cd_shm.frame_seq, __ATOMIC_ACQUIRE);
+        memcpy(&snap, (const void *)&g_d3_cd_shm, sizeof(snap));
+        uint32_t b = __atomic_load_n(&g_d3_cd_shm.frame_seq, __ATOMIC_ACQUIRE);
+        if (a == b) break;
+    }
+
+    const uint32_t gseq = snap.frame_seq;
+    const uint32_t gtick = snap.last_cur_tick;
+    int active_mask = 0;
+    for (int i = 0; i < 7; i++) {
+        const struct s2a_d3_cd_slot *sl = &snap.slots[i];
+        if (sl->seq == 0 || (gseq - sl->seq) > 28u) continue;
+        if (sl->power_sno == -1) continue;
+        int logical = d3_btn_enum_to_logical(sl->button_enum);
+        if (logical < 0 || logical > 6) continue;
+        uint32_t cur = gtick ? gtick : sl->cur_tick;
+        uint32_t rem = 0, total = 0;
+        if (sl->end_tick > sl->start_tick && cur < sl->end_tick) {
+            uint32_t r = sl->end_tick - cur;
+            uint32_t t = sl->end_tick - sl->start_tick;
+            if (r <= 60u * 3600u && t <= 60u * 3600u) {
+                rem = r;
+                total = t;
+            }
+        }
+        out[logical * 4 + 0] = (int32_t)rem;
+        out[logical * 4 + 1] = (int32_t)total;
+        out[logical * 4 + 2] = sl->hud_slot;
+        out[logical * 4 + 3] = sl->power_sno;
+        active_mask |= (1 << logical);
+    }
+    out[28] = (int32_t)gtick;
+    out[29] = active_mask;
+    return active_mask;
+}
+
+static void d3_apply_hud_hooks(const char *what, uint8_t *base, uint64_t image_len) {
+    if (!base || image_len <= 0xc72ec0ull) return;
+    uint32_t *mm_csel = (uint32_t *)(base + 0x3ece3cull);
+    uint32_t *mm_ldp  = (uint32_t *)(base + 0x3ece44ull);
+    if (mm_csel[0] != 0x9a9502e8u || mm_ldp[0] != 0x2d412408u) return;
+
+    const uint32_t *cave_check = (const uint32_t *)(base + 0xc72ba0ull);
+    for (size_t i = 0; i < (0x320u / 4u); i++) {
+        if (cave_check[i] != 0u) return;
+    }
+
+    const char *mm_env = getenv("S2A_D3_MINIMAP_TOP_RIGHT");
+    if (!mm_env || !(mm_env[0] == '0' && !mm_env[1])) {
+        float dx = 0.0f;
+        float abs_y = 12.0f;
+        const char *dx_env = getenv("S2A_D3_MINIMAP_DX");
+        const char *y_env  = getenv("S2A_D3_MINIMAP_Y");
+        if (dx_env && dx_env[0]) dx = strtof(dx_env, NULL);
+        if (y_env && y_env[0])   abs_y = strtof(y_env, NULL);
+
+        static const uint32_t mm_stub[9] = {
+            0xbd408800u, 0x1c0000c2u, 0x1c0000c1u, 0x1e222800u, 0x1e260008u, 0x1e260029u, 0xd65f03c0u, 0x00000000u, 0x00000000u
+        };
+        uint32_t *dst = (uint32_t *)(base + 0xc72ba0ull);
+        memcpy(dst, mm_stub, sizeof(mm_stub));
+        memcpy(&dst[7], &dx, sizeof(dx));
+        memcpy(&dst[8], &abs_y, sizeof(abs_y));
+        *mm_ldp = 0x94221757u; // bl 0xc72ba0
+
+        __android_log_print(ANDROID_LOG_INFO, "S2Arm",
+                            "D3 minimap HUD hook (%s): top-right anchor_sp.x + abs_y=%.1f (dx=%.1f)",
+                            what ? what : "main", (double)abs_y, (double)dx);
+    }
+
+    const char *cd_env = getenv("S2A_D3_NATIVE_COOLDOWN");
+    if (!cd_env || !(cd_env[0] == '0' && !cd_env[1])) {
+        uint32_t *cd_skill_bl  = (uint32_t *)(base + 0x417cd8ull);
+        uint32_t *cd_potion_bl = (uint32_t *)(base + 0x41853cull);
+        if (*cd_skill_bl == 0x97fe0a52u && *cd_potion_bl == 0x97fe0839u) {
+            memset((void *)&g_d3_cd_shm, 0, sizeof(g_d3_cd_shm));
+            g_d3_cd_last_seen_seq = 0;
+            g_d3_cd_last_seen_ms = 0;
+            uint32_t cd_stub[64] = {
+                0x2a1503e9u, 0xb85d82cau, 0xb944fc0bu, 0x14000004u, 0x528000c9u, 0x1280002au, 0x5280002bu, 0xa9bd7bfdu,
+                0x910003fdu, 0xa90153f3u, 0xa9025bf5u, 0x91132013u, 0x12000934u, 0x2a0a03f5u, 0xb3607d75u, 0xaa1303e0u,
+                0x97dad2b0u, 0x34000360u, 0xaa1303e0u, 0x97dafcadu, 0xb4000300u, 0xb941d016u, 0xb941cc09u, 0xb3607d36u,
+                0x97cf3ac8u, 0x2a0003ebu, 0x5800048cu, 0xb40001ccu, 0xb941018du, 0x110005adu, 0xb901018du, 0xb901058bu,
+                0x8b14158eu, 0xd360fec9u, 0x2a1603eau, 0x290029c9u, 0xd360feafu, 0x29013dcbu, 0x2a1503f0u, 0x290251d0u,
+                0xb90019cdu, 0xd360fec9u, 0x4b0902c0u, 0x1400000fu, 0x5800024cu, 0xb400018cu, 0xb941018du, 0x110005adu,
+                0xb901018du, 0xb941058bu, 0x8b14158eu, 0x29007ddfu, 0xd360feafu, 0x29013dcbu, 0x2a1503f0u, 0x290251d0u,
+                0xb90019cdu, 0x12800000u, 0xa9425bf5u, 0xa94153f3u, 0xa8c37bfdu, 0xd65f03c0u, 0x00000000u, 0x00000000u,
+            };
+            uint64_t shm_addr = (uint64_t)(uintptr_t)&g_d3_cd_shm;
+            cd_stub[62] = (uint32_t)(shm_addr & 0xffffffffull);
+            cd_stub[63] = (uint32_t)(shm_addr >> 32);
+            memcpy(base + 0xc72dc0ull, cd_stub, sizeof(cd_stub));
+            *cd_skill_bl  = 0x94216c3au; // 0x417cd8: bl 0xc72dc0
+            *cd_potion_bl = 0x94216a25u; // 0x41853c: bl 0xc72dd0
+
+            int clean_icons = 0;
+            const char *clean_env = getenv("S2A_D3_CLEAN_HOTBAR_ICONS");
+            if (!clean_env || !(clean_env[0] == '0' && !clean_env[1])) {
+                uint32_t *kb_ldr = (uint32_t *)(base + 0x41803cull);
+                uint32_t *kb_mov = (uint32_t *)(base + 0x418040ull);
+                if (*kb_ldr == 0xf9408908u && *kb_mov == 0xaa0003e1u) {
+                    *kb_ldr = 0xf9402908u; // ldr x8, [x8, #0x50] (UIControl::SetVisible)
+                    *kb_mov = 0x2a1f03e1u; // mov w1, wzr (false)
+                    clean_icons = 1;
+                }
+                uint32_t *cd_cover_vis = (uint32_t *)(base + 0x417cecull);
+                uint32_t *cd_spark_vis = (uint32_t *)(base + 0x417d70ull);
+                if (*cd_cover_vis == 0x320003e1u && *cd_spark_vis == 0x320003e1u) {
+                    *cd_cover_vis = 0x2a1f03e1u; // mov w1, wzr (false)
+                    *cd_spark_vis = 0x2a1f03e1u; // mov w1, wzr (false)
+                    clean_icons |= 2;
+                }
+            }
+
+            __android_log_print(ANDROID_LOG_INFO, "S2Arm",
+                                "D3 native cooldown hook (%s): 6 skills + potion 60Hz ticks & button map active (clean_icons=%d)",
+                                what ? what : "main", clean_icons);
+        }
+    }
+}
+#endif
+
 #if defined(__OHOS__)
 #include "../../ohos/native/tsd_ohos.h"
 #include "../../ohos/native/signed_module.h"
@@ -298,6 +496,9 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
     if (far) { memcpy(m->base, raw, l->file_image_len); memcpy(a, raw + l->file_image_len, sz - l->file_image_len); }
     else memcpy(m->base, raw, sz);
     if (l2) memcpy(m->base + l->patch2_off, raw + sz, sz_all - sz);
+#if defined(__ANDROID__)
+    d3_apply_hud_hooks(what, m->base, far ? l->file_image_len : sz);
+#endif
     uint64_t *page = (uint64_t *)(m->base + l->key_page_off);
     memset(page, 0, PAGE16);
     for (unsigned k = 0; k < S2A_KEY_N; k++) page[l->key_idx[k]] = slot_off[k];

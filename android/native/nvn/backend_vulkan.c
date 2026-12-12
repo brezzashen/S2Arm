@@ -477,7 +477,9 @@ struct vk_segment {
     uint64_t wsi_seq;   // 呈现段的序号（>0）：worker 等到它的栅栏后记进 g.wsi_done，取图复用信号量前按它等（见 backend_vulkan_wsi.inc）
     nvn_gpu_rc rc;
     char why[192];
+    uint8_t hud_slot;
 };
+static void hud_capture_complete(uint8_t slot_1based, int failed);
 
 struct feedback_copy {
     struct feedback_copy *next;
@@ -3362,6 +3364,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
             s2a_adpf_gpu_frame_end(adpf_epoch, adpf_seq, failed ? 0 : adpf_complete_ns);
     }
     if (s->internal) {   // 呈现段：没有回调、不动时间线
+        if (s->hud_slot) hud_capture_complete(s->hud_slot, failed);
         if (nvn_vk_frame_log_gpu_frame_end) nvn_vk_frame_log_gpu_frame_end();   // 本帧各段都排在上屏段之前完成：在这里结一帧
         if (s2a_adpf_legacy_gpu_frame_end) s2a_adpf_legacy_gpu_frame_end();
         pthread_mutex_lock(&g_mu);
@@ -4204,6 +4207,7 @@ uint32_t nvn_gpu_format_caps(uint32_t nvn_format) {
 static void wsi_close_locked(void);   // backend_vulkan_wsi.inc
 static void clr_close(void);          // backend_vulkan_clear.inc
 static void dtx_close(void);          // backend_vulkan_draw_tex.inc
+static void hud_capture_close(void);
 static void depth_blit_close(void);   // backend_vulkan_depth_blit.inc
 static void cold_guard_close(void);
 static void easu_close(void);   // backend_vulkan_easu.inc
@@ -4317,6 +4321,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     bufsub_close(g.d);
     clr_close();
     dtx_close();
+    hud_capture_close();
     depth_blit_close();
     dset_close();   // 在途段都完成了：增长池整池销毁（组随池一起没了；布局只在会话收尾销毁，下面销毁完管线之后才轮到它，所以回收表不用跟着布局摘表）
     prs_close();    // 整池组回收的空闲组：连池销毁
@@ -14002,7 +14007,10 @@ void nvn_gpu_vk_test_device_lost(int on) {
     pthread_mutex_unlock(&g_mu);
 }
 
+static uint8_t hud_capture_record(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s, struct nvn_gpu_tex_s *st, const nvn_gpu_present_desc *d, const VkFormatProperties *fp, int keep_src_transfer_src);
+static void hud_capture_abort(uint8_t slot_1based);
 #include "backend_vulkan_wsi.inc"
+#include "backend_vulkan_hud_capture.inc"
 
 #ifdef S2A_NVK_BACKEND_HOST_TEST
 // ---- 宿主单测入口（只有宿主测试的 cc 命令行定义 S2A_NVK_BACKEND_HOST_TEST；正式构建里这段不存在）----
