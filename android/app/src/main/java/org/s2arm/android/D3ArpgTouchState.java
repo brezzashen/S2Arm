@@ -1047,7 +1047,10 @@ public final class D3ArpgTouchState {
                 return;
             }
 
-            // Dedicated Evade button (tap + drag) handles all rolls; do not arm accidental empty-screen swipe rolls.
+            // Empty right-half screen: arm directional swipe-to-evade gesture
+            if (xDp >= widthDp * 0.46f) {
+                f.target = TARGET_SWIPE_EVADE;
+            }
         } else {
             // Menu mode: empty left-half area spawns dynamic floating left stick for 360-deg radial wheels
             boolean inMenuZone = xDp >= 0f && xDp < menuJoyZoneRight
