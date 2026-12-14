@@ -10436,7 +10436,7 @@ static void shmap_load_once(void) {
     uint8_t native_lb, lb_bias_only;   // S2A_LBN 可特化为真；lb_bias_only 表示这支着色器不读表后半段的定点深度标志
     id<MTLLibrary> se_lib; NSString *se_name; uint8_t se_fc;   // 12-10：main0 声明了采样模拟开关 S2A_SE（编号 105，S2A.Dsh FsSe）—— 变体 = 它的库里按 se_name 特化 S2A_SE = true（se_packed），不再另有 _se 库
     id se_main; uint8_t se_st, se_fold;   // se_fold: the variant can read folded linear textures (its library has s2a_se_fold; se_lib_fold). S2Arm #800: the reduction variant <key>_se's main0 (se_fn) and where it stands (SE_NONE / SE_BUSY / SE_READY / SE_FAIL, atomic: se_want, se_done)
-    uint8_t nts, size_abi, size_exact, rs_never;   // rs_never: legacy_1x only because it reads kinds the host never scales (never_scaled_*): internal resolution may scale its 2D reads (rs_bind_check)
+    uint8_t nts, size_abi, size_exact, rs_never, wd_fragc_imgw;   // rs_never: legacy_1x only because it reads kinds the host never scales (never_scaled_*): internal resolution may scale its 2D reads (rs_bind_check); wd_fragc_imgw: scale_exact == 0 only because of image_write (+ non-2D/never_scaled), so gl_FragCoord can still be scaled to guest coords
     int8_t exact; struct { uint8_t idx, img, reg; } ts[72];   // S2Arm widen: the scaled fetches (json tex_scales: render_scale index, image?, replay slot) and scale_exact (-1 = library without it); wd_tex_scales
     uint8_t ts_lost;   // S2Arm internal resolution: tex_scales entries not loaded (out of range): the shader counts as not exact for scaled textures (rs_support)
     NSString *posb; NSArray *posu; NSData *pos; int8_t pos_st;   // S2Arm widen geometry (11-06): json pos_slice (base64 SpirvPosSlice.Packed, decoded on first use into pos; pos_st 1 ok / -1 bad) and pos_ubo [[SPIR-V binding, uniform register]]
@@ -11268,6 +11268,31 @@ static inline int shader_fragz_from_json(NSDictionary *j, int fragc) {
 // 弱链接[nvntest]：dm_shader_pkg_retrans（host/dsh_miss.inc 提供；图形单测不链宿主）
 extern int dm_shader_pkg_retrans(const char *k16, int nvn_stage) __attribute__((weak));
 static int fb_loadable(NSString *pc);
+// Widen fragment-coord eligibility when scale_exact == 0 solely because of image_write
+// (plus non-2D / never-scaled / sampler-type reasons). Such shaders have no unscaled
+// integer texelFetch / imageLoad reads; keeping gl_FragCoord in guest coordinates lets
+// normalized sample(gl_FragCoord.xy * inv_res) cover the full widened target (e.g.
+// title 01004A4010FEA000 FilterShaderResolveWithHalf on tall screens, ky = 1.25).
+static uint8_t wd_fragc_imgw_from_reasons(id reasons) {
+    if (![reasons isKindOfClass:[NSArray class]] || ![reasons count]) return 0;
+    int has_imgw = 0;
+    for (id r in reasons) {
+        if (![r isKindOfClass:[NSString class]]) return 0;
+        if ([r isEqual:@"unsupported_scaled_access:image_write"] || [r hasPrefix:@"unsupported_scaled_access:image_write:"]) {
+            has_imgw = 1; continue;
+        }
+        if ([r hasPrefix:@"unsupported_scaled_access:resource_scale_unsupported:"] ||
+            [r isEqual:@"unsupported_scaled_access:non_2d_or_unknown_image_type"] ||
+            [r hasPrefix:@"unsupported_scaled_access:non_2d_resource:"] ||
+            [r hasPrefix:@"unsupported_scaled_access:never_scaled_"] ||
+            [r hasPrefix:@"unknown_missing_fact:sampler_type:"]) continue;
+        return 0;
+    }
+    return (uint8_t)has_imgw;
+}
+static int wd_shader_fragc_ok(const NvShader *sh) {
+    return sh && sh->fragc && (sh->exact != 0 || sh->wd_fragc_imgw);
+}
 static NvShader *shader_build(NSString *pc, int stage, int layer, int depth_zero) {
     NSError *e = nil; NSString *mnote = nil, *msrc = nil;   // #065090 msl_note
     // S2Arm: a key missing from the library is looked up in DM_MSL_FALLBACK (the on-device fallback translation writes <key>_b.metal + .json there; iOS cannot store a metallib built at runtime)
@@ -11423,6 +11448,8 @@ static NvShader *shader_build(NSString *pc, int stage, int layer, int depth_zero
             all &= [r isKindOfClass:[NSString class]] && ([r hasPrefix:@"unsupported_scaled_access:never_scaled_"] || [r hasPrefix:@"unknown_missing_fact:sampler_type:"]);
         o->rs_never = (uint8_t)all;
     }
+    if (o->fragc && o->exact == 0 && o->size_abi)
+        o->wd_fragc_imgw = wd_fragc_imgw_from_reasons(j[@"resolution_scale_reasons"]);
     uint8_t scale_indices[73] = {0};
     for (id e in [j[@"tex_scales"] isKindOfClass:[NSArray class]] ? j[@"tex_scales"] : @[]) {
         if (![e isKindOfClass:[NSArray class]] || [e count] != 3 ||
