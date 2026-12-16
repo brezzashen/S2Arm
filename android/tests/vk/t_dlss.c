@@ -38,9 +38,11 @@ int nvn_plat_window_size(void *w,uint32_t *x,uint32_t *y){(void)w;(void)x;(void)
 void nvn_plat_safepoint(void){}
 static int g_flag_standin = 1;   // 调试开关 nvn_tensor_standin 的值（诊断关那一臂置 0）
 static int g_flag_sgsr2;         // 调试开关 dlss_sgsr2：本夹具核自研时域路径（0）
+static int g_flag_self = 1;      // 调试开关 dlss_self：缺省 1；SGSR2 专臂置 0 让 SGSR2 接管
 int nvn_plat_flag(const char *n,int d){
     if (n && !strcmp(n, "nvn_tensor_standin")) return g_flag_standin;
     if (n && !strcmp(n, "dlss_sgsr2")) return g_flag_sgsr2;
+    if (n && !strcmp(n, "dlss_self")) return g_flag_self;
     if (n && !strcmp(n, "dlss_armasr")) return 0;   // 宿主机夹具不链 Arm ASR 泛型库，核 SGSR2 / 自研路径
     return d;
 }
@@ -434,7 +436,7 @@ int main(void) {
 
     // 10. SGSR2 两遍时域路径（debug.s2a.dlss_sgsr2=1）：常色 P 首帧 reset 输出应为有限非零值并记 GPU 写过，不报红；
     //     validation 层顺带覆盖新描述符布局 / 推常量 / 两个 compute 管线与内部图屏障。
-    g_flag_sgsr2 = 1;
+    g_flag_sgsr2 = 1; g_flag_self = 0;
     arm_begin(); fill(in_k, P1, NULL, 0, 0, 0, 0); fill_depth(1.0f); fill_motion(0, 0);
     issue_dlss_op(1, 1, 0, 0, 16, 16, 0x445566778899aabbull);
     arm_end();
@@ -452,7 +454,7 @@ int main(void) {
              finite, nonzero, said_sgsr2, red, n_mark, g_out[0], g_out[1], g_out[2], g_out[3]);
     }
     rp_draw_reset();
-    g_flag_sgsr2 = 0;
+    g_flag_sgsr2 = 0; g_flag_self = 1;
 
     rp_buf_reset();
     nvn_gpu_buf_release(readback, NULL, NULL);

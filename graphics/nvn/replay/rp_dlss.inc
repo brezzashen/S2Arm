@@ -22,9 +22,12 @@
 static int dlss_sgsr2_on(void) { return nvn_plat_flag("dlss_sgsr2", 1) != 0; }
 #endif
 #if S2A_DLSS_ARMASR
-// 实验开关（debug.s2a.dlss_armasr，缺省 1 = 本实验分支优先用 Arm ASR；=0 跳过它）
-static int dlss_armasr_on(void) { return nvn_plat_flag("dlss_armasr", 1) != 0; }
+// 实验开关（debug.s2a.dlss_armasr，缺省 0 = 自研时域优先，Arm ASR 仅作对照/回退候选；=1 且关掉 dlss_self 时才走它）
+static int dlss_armasr_on(void) { return nvn_plat_flag("dlss_armasr", 0) != 0; }
 #endif
+// 自研时域核优先（实测 RDR Adreno 730：GPU 1.14–1.17ms，与 SGSR2 相当、比 Arm ASR 省 2ms，画面与帧率最好）。
+// 对照实验时在调试构建设 debug.s2a.dlss_self=0 再打开相应候选开关。
+static int dlss_self_on(void) { return nvn_plat_flag("dlss_self", 1) != 0; }
 
 struct dlss_tmp { nvn_gpu_tex t; nvn_gpu_view v; uint32_t w, h; };
 static struct dlss_tmp g_dlss_tmp[4];
@@ -287,7 +290,7 @@ void rp_op_dlss(nvn_gpu_cmd c, const p_dlss *d, const void *rec) {
                 mrect[0] == 0 && mrect[1] == 0 && (uint32_t)mrect[2] == miw && (uint32_t)mrect[3] == mih &&
                 dr[0] == 0 && dr[1] == 0 && (uint32_t)dr[2] == ow_tex && (uint32_t)dr[3] == oh_tex;
 #if S2A_DLSS_ARMASR
-            if (!via_upscaler && dlss_armasr_on() && nvn_gpu_dlss_armasr && full_shape_ok) {
+            if (!via_upscaler && !dlss_self_on() && dlss_armasr_on() && nvn_gpu_dlss_armasr && full_shape_ok) {
                 struct dlss_hist *hsa = dlss_hist_get(d->network, (uint32_t)dr[2], (uint32_t)dr[3], rw, rh,
                                                       d->flags, (uint32_t)tc->d.format, (uint32_t)to->d.format);
                 if (hsa && dlss_hist_ensure_sgsr2(hsa, rw, rh)) {
@@ -325,7 +328,7 @@ void rp_op_dlss(nvn_gpu_cmd c, const p_dlss *d, const void *rec) {
             }
 #endif
 #if S2A_DLSS_SGSR2
-            if (!via_upscaler && dlss_sgsr2_on() && nvn_gpu_dlss_sgsr2 && full_shape_ok) {
+            if (!via_upscaler && !dlss_self_on() && dlss_sgsr2_on() && nvn_gpu_dlss_sgsr2 && full_shape_ok) {
                 struct dlss_hist *hs2 = dlss_hist_get(d->network, (uint32_t)dr[2], (uint32_t)dr[3], rw, rh,
                                                       d->flags, (uint32_t)tc->d.format, (uint32_t)to->d.format);
                 if (hs2 && dlss_hist_ensure_sgsr2(hs2, rw, rh)) {
@@ -362,7 +365,7 @@ void rp_op_dlss(nvn_gpu_cmd c, const p_dlss *d, const void *rec) {
                 }
             }
 #endif
-            if (!via_upscaler) {
+            if (!via_upscaler && dlss_self_on()) {
                 struct dlss_hist *hs = dlss_hist_get(d->network, (uint32_t)dr[2], (uint32_t)dr[3], 0, 0,
                                                      d->flags, (uint32_t)tc->d.format, (uint32_t)to->d.format);
                 if (hs) {
