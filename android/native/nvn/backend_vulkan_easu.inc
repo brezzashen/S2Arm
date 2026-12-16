@@ -1141,8 +1141,11 @@ int nvn_gpu_dlss_armasr(nvn_gpu_cmd ch, nvn_gpu_view color, nvn_gpu_view depth, 
     }
     const VkFormat fc = color->tex->format, fd = depth->tex->format, fm = motion->tex->format;
     if ((fc != VK_FORMAT_B10G11R11_UFLOAT_PACK32 && fc != VK_FORMAT_R16G16B16A16_SFLOAT) ||
-        fd != VK_FORMAT_D32_SFLOAT || fm != VK_FORMAT_R16G16_SFLOAT) {
-        set_sticky(c, NVN_GPU_E_ARG, "Arm ASR：输入格式不支持（色 %d 深 %d 运动 %d）", (int)fc, (int)fd, (int)fm); return 0;
+        (fd != VK_FORMAT_D32_SFLOAT && fd != VK_FORMAT_D24_UNORM_S8_UINT) || fm != VK_FORMAT_R16G16_SFLOAT) {
+        // 实验候选：格式不支持时只跳过本核、不把命令缓冲标成失败（后续 SGSR2 / 自研时域 / EASU 继续回放）
+        static _Atomic int said;
+        if (!atomic_exchange(&said, 1)) { char b[160]; snprintf(b, sizeof b, "Arm ASR：输入格式不支持（色 %d 深 %d 运动 %d）", (int)fc, (int)fd, (int)fm); nvn_plat_log(NVN_PLAT_LOG_WARN, "armasr", b); }
+        return 0;
     }
 
     if (!s2a_armasr_prepare(g.d, g.phys, vkGetDeviceProcAddr, pp->render_w, pp->render_h, pp->display_w, pp->display_h)) return 0;

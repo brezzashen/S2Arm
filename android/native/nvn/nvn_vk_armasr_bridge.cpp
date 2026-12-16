@@ -22,18 +22,29 @@ __attribute__((used, retain)) static const char k_arm_asr_license_marker[] = "S2
 
 namespace {
 
-struct armasr_state {
+// 一款游戏开局会在标题 / 菜单 / 游戏内切换多个 DLSS 输出尺寸（如 RDR 的 1920x1080 -> 1280x720）；
+// 每个尺寸组合保留一个 FSR2 上下文（共享一套 Vulkan 后端后备内存，库内按 effectContextId 分槽）。
+#define ASR_MAX_CTX 8
+
+struct armasr_ctx {
     FfxmFsr2Context *ctx;
-    FfxmInterface iface;
-    void *scratch;
-    size_t scratch_size;
-    VkDevice device;
-    VkPhysicalDevice physical;
     uint32_t render_w, render_h, display_w, display_h;
-    int inited;
     int created;
     int failed;
     uint64_t count;
+};
+
+struct armasr_state {
+    VkDevice device;
+    VkPhysicalDevice physical;
+    PFN_vkGetDeviceProcAddr gdpa;
+    FfxmInterface iface;
+    void *scratch;
+    size_t scratch_size;
+    int iface_ready;
+    int iface_failed;
+    struct armasr_ctx c[ASR_MAX_CTX];
+    int n;
 };
 
 armasr_state g_asr;
@@ -68,6 +79,7 @@ FfxmSurfaceFormat map_format(int vkfmt) {
     case VK_FORMAT_R16G16_SFLOAT: return FFXM_SURFACE_FORMAT_R16G16_FLOAT;
     case VK_FORMAT_R32_SFLOAT:
     case VK_FORMAT_D32_SFLOAT: return FFXM_SURFACE_FORMAT_R32_FLOAT;
+    case VK_FORMAT_D24_UNORM_S8_UINT: return FFXM_SURFACE_FORMAT_D24_UNORM_S8_UINT;
     case VK_FORMAT_R8G8B8A8_UNORM: return FFXM_SURFACE_FORMAT_R8G8B8A8_UNORM;
     default: return FFXM_SURFACE_FORMAT_UNKNOWN;
     }
@@ -86,57 +98,65 @@ FfxmResource make_resource(VkImage img, FfxmSurfaceFormat fmt, uint32_t w, uint3
     return arm::ffxmGetResourceVK(reinterpret_cast<void *>(img), d, nullptr, FFXM_RESOURCE_STATE_GENERIC_READ);
 }
 
-void destroy_locked(void) {
-    if (g_asr.ctx) {
-        if (g_asr.created) arm::ffxmFsr2ContextDestroy(g_asr.ctx);
-        free(g_asr.ctx);
-        g_asr.ctx = nullptr;
+void ctx_free_locked(struct armasr_ctx *c) {
+    if (c->ctx) {
+        if (c->created) arm::ffxmFsr2ContextDestroy(c->ctx);
+        free(c->ctx);
+        c->ctx = nullptr;
     }
-    g_asr.created = 0;
+    c->created = 0;
+    c->count = 0;
+}
+
+void destroy_all_locked(void) {
+    for (int i = 0; i < g_asr.n; i++) ctx_free_locked(&g_asr.c[i]);
+    g_asr.n = 0;
     if (g_asr.scratch) {
         free(g_asr.scratch);
         g_asr.scratch = nullptr;
     }
     g_asr.scratch_size = 0;
-    g_asr.inited = 0;
-    g_asr.render_w = g_asr.render_h = g_asr.display_w = g_asr.display_h = 0;
-    g_asr.count = 0;
+    memset(&g_asr.iface, 0, sizeof g_asr.iface);
+    g_asr.iface_ready = 0;
+    g_asr.iface_failed = 0;
+    g_asr.device = VK_NULL_HANDLE;
+    g_asr.physical = VK_NULL_HANDLE;
+    g_asr.gdpa = nullptr;
 }
 
-int init_locked(VkDevice device, VkPhysicalDevice physical, PFN_vkGetDeviceProcAddr gdpa,
-                uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh) {
-    if (g_asr.failed) return 0;
-    if (g_asr.inited) {
-        if (g_asr.render_w != rw || g_asr.render_h != rh || g_asr.display_w != dw || g_asr.display_h != dh) {
-            asr_note(NVN_PLAT_LOG_WARN, "Arm ASR 上下文已按 %ux%u -> %ux%u 建好，%ux%u -> %ux%u 不重建，本帧回落",
-                     g_asr.render_w, g_asr.render_h, g_asr.display_w, g_asr.display_h, rw, rh, dw, dh);
-            return 0;
-        }
-        return 1;
-    }
-    g_asr.device = device;
-    g_asr.physical = physical;
-    g_asr.ctx = static_cast<FfxmFsr2Context *>(calloc(1, sizeof(FfxmFsr2Context)));
-    if (!g_asr.ctx) { g_asr.failed = 1; asr_note(NVN_PLAT_LOG_RED, "Arm ASR 上下文结构分配失败"); return 0; }
-    g_asr.scratch_size = arm::ffxmGetScratchMemorySizeVK(physical, 1);
+int ensure_iface_locked(void) {
+    if (g_asr.iface_ready) return 1;
+    if (g_asr.iface_failed) return 0;
+    g_asr.scratch_size = arm::ffxmGetScratchMemorySizeVK(g_asr.physical, ASR_MAX_CTX);
     if (!g_asr.scratch_size || posix_memalign(&g_asr.scratch, 64, (g_asr.scratch_size + 63u) & ~(size_t)63u) != 0 || !g_asr.scratch) {
-        g_asr.failed = 1; destroy_locked();
+        g_asr.iface_failed = 1;
         asr_note(NVN_PLAT_LOG_RED, "Arm ASR 后备内存分配失败（需 %zu 字节）", g_asr.scratch_size);
         return 0;
     }
     memset(g_asr.scratch, 0, g_asr.scratch_size);
     VkDeviceContext vdc = {};
-    vdc.vkDevice = device;
-    vdc.vkPhysicalDevice = physical;
-    vdc.vkDeviceProcAddr = gdpa;
+    vdc.vkDevice = g_asr.device;
+    vdc.vkPhysicalDevice = g_asr.physical;
+    vdc.vkDeviceProcAddr = g_asr.gdpa;
     FfxmDevice fdev = arm::ffxmGetDeviceVK(&vdc);
     memset(&g_asr.iface, 0, sizeof g_asr.iface);
-    FfxmErrorCode e = arm::ffxmGetInterfaceVK(&g_asr.iface, fdev, g_asr.scratch, g_asr.scratch_size, 1);
+    FfxmErrorCode e = arm::ffxmGetInterfaceVK(&g_asr.iface, fdev, g_asr.scratch, g_asr.scratch_size, ASR_MAX_CTX);
     if (e != FFXM_OK) {
-        g_asr.failed = 1; destroy_locked();
+        g_asr.iface_failed = 1;
+        free(g_asr.scratch); g_asr.scratch = nullptr; g_asr.scratch_size = 0;
         asr_note(NVN_PLAT_LOG_RED, "Arm ASR Vulkan 接口建立失败（错误码 %d）", (int)e);
         return 0;
     }
+    g_asr.iface_ready = 1;
+    return 1;
+}
+
+int ctx_create_locked(struct armasr_ctx *c, uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh) {
+    c->render_w = rw; c->render_h = rh;
+    c->display_w = dw; c->display_h = dh;
+    if (!ensure_iface_locked()) { c->failed = 1; return 0; }
+    c->ctx = static_cast<FfxmFsr2Context *>(calloc(1, sizeof(FfxmFsr2Context)));
+    if (!c->ctx) { c->failed = 1; asr_note(NVN_PLAT_LOG_RED, "Arm ASR 上下文结构分配失败"); return 0; }
     FfxmFsr2ContextDescription cd = {};
     cd.qualityMode = FFXM_FSR2_SHADER_QUALITY_MODE_PERFORMANCE;
     cd.flags = FFXM_FSR2_ENABLE_HIGH_DYNAMIC_RANGE | FFXM_FSR2_ENABLE_DEPTH_INVERTED | FFXM_FSR2_ENABLE_AUTO_EXPOSURE;
@@ -146,20 +166,44 @@ int init_locked(VkDevice device, VkPhysicalDevice physical, PFN_vkGetDeviceProcA
     cd.displaySize.height = dh;
     cd.backendInterface = g_asr.iface;
     cd.fpMessage = asr_message;
-    e = arm::ffxmFsr2ContextCreate(g_asr.ctx, &cd);
+    FfxmErrorCode e = arm::ffxmFsr2ContextCreate(c->ctx, &cd);
     if (e != FFXM_OK) {
-        g_asr.failed = 1; destroy_locked();
-        asr_note(NVN_PLAT_LOG_RED, "Arm ASR 上下文创建失败（错误码 %d）", (int)e);
+        c->failed = 1;
+        free(c->ctx); c->ctx = nullptr;
+        asr_note(NVN_PLAT_LOG_RED, "Arm ASR 上下文创建失败（错误码 %d，%ux%u → %ux%u）", (int)e, rw, rh, dw, dh);
         return 0;
     }
-    g_asr.created = 1;
-    g_asr.inited = 1;
-    g_asr.render_w = rw; g_asr.render_h = rh;
-    g_asr.display_w = dw; g_asr.display_h = dh;
-    g_asr.count = 0;
-    asr_note(NVN_PLAT_LOG_INFO, "Arm ASR 上下文已建：Performance / HDR / 反向深度 / 自动曝光，%ux%u → %ux%u，scratch %zu KiB",
-             rw, rh, dw, dh, g_asr.scratch_size / 1024);
+    c->created = 1;
+    c->count = 0;
+    asr_note(NVN_PLAT_LOG_INFO, "Arm ASR 上下文已建：Performance / HDR / 反向深度 / 自动曝光，%ux%u → %ux%u，scratch %zu KiB（槽 %d/%d）",
+             rw, rh, dw, dh, g_asr.scratch_size / 1024, g_asr.n, ASR_MAX_CTX);
     return 1;
+}
+
+struct armasr_ctx *find_ctx_locked(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh) {
+    for (int i = 0; i < g_asr.n; i++) {
+        struct armasr_ctx *c = &g_asr.c[i];
+        if (c->render_w == rw && c->render_h == rh && c->display_w == dw && c->display_h == dh) return c;
+    }
+    return nullptr;
+}
+
+int init_locked(VkDevice device, VkPhysicalDevice physical, PFN_vkGetDeviceProcAddr gdpa,
+                uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh) {
+    if (!device || !physical || !rw || !rh || !dw || !dh) return 0;
+    if (g_asr.n > 0 && (g_asr.device != device || g_asr.physical != physical || g_asr.gdpa != gdpa)) destroy_all_locked();
+    g_asr.device = device; g_asr.physical = physical; g_asr.gdpa = gdpa;
+    struct armasr_ctx *c = find_ctx_locked(rw, rh, dw, dh);
+    if (c) return c->failed ? 0 : 1;
+    if (g_asr.n >= ASR_MAX_CTX) {
+        static int said;
+        if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+            asr_note(NVN_PLAT_LOG_WARN, "Arm ASR 上下文槽已满（%d），%ux%u → %ux%u 本帧回落", ASR_MAX_CTX, rw, rh, dw, dh);
+        return 0;
+    }
+    c = &g_asr.c[g_asr.n++];
+    memset(c, 0, sizeof *c);
+    return ctx_create_locked(c, rw, rh, dw, dh);
 }
 
 } // namespace
@@ -177,7 +221,8 @@ extern "C" int s2a_armasr_record(VkCommandBuffer cb, VkImage color, VkImage dept
                                  const s2a_armasr_params *p) {
     if (!cb || !p || !color || !depth || !motion || !output) return 0;
     pthread_mutex_lock(&g_asr_mu);
-    if (!g_asr.inited) { pthread_mutex_unlock(&g_asr_mu); return 0; }
+    struct armasr_ctx *c = find_ctx_locked(p->render_w, p->render_h, p->display_w, p->display_h);
+    if (!c || c->failed || !c->ctx) { pthread_mutex_unlock(&g_asr_mu); return 0; }
     const FfxmSurfaceFormat fc = map_format(p->vk_fmt_color);
     const FfxmSurfaceFormat fd = map_format(p->vk_fmt_depth);
     const FfxmSurfaceFormat fm = map_format(p->vk_fmt_motion);
@@ -210,22 +255,21 @@ extern "C" int s2a_armasr_record(VkCommandBuffer cb, VkImage color, VkImage dept
     d.cameraFar = p->camera_far;
     d.cameraFovAngleVertical = p->camera_fov_vertical;
     d.viewSpaceToMetersFactor = 1.0f;
-    FfxmErrorCode e = arm::ffxmFsr2ContextDispatch(g_asr.ctx, &d);
+    FfxmErrorCode e = arm::ffxmFsr2ContextDispatch(c->ctx, &d);
     if (e != FFXM_OK) {
-        asr_note(NVN_PLAT_LOG_RED, "Arm ASR 派发失败（错误码 %d，第 %llu 帧）", (int)e, (unsigned long long)g_asr.count);
+        asr_note(NVN_PLAT_LOG_RED, "Arm ASR 派发失败（错误码 %d，第 %llu 帧）", (int)e, (unsigned long long)c->count);
         pthread_mutex_unlock(&g_asr_mu);
         return 0;
     }
-    g_asr.count++;
+    c->count++;
     pthread_mutex_unlock(&g_asr_mu);
     return 1;
 }
 
 extern "C" void s2a_armasr_release(void) {
     pthread_mutex_lock(&g_asr_mu);
-    if (g_asr.inited || g_asr.ctx || g_asr.scratch) {
-        destroy_locked();
-        g_asr.failed = 0;
+    if (g_asr.n > 0) {
+        destroy_all_locked();
         asr_note(NVN_PLAT_LOG_INFO, "Arm ASR 上下文已释放");
     }
     pthread_mutex_unlock(&g_asr_mu);

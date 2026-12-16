@@ -18,6 +18,8 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+//
+// S2Arm 修改说明（2026-12）：新增外部深度格式 D24_UNORM_S8_UINT，供 Vulkan 后端按原格式建深度视图采样。
 
 #pragma once
 
@@ -257,7 +259,8 @@ typedef enum FfxmSurfaceFormat {
     FFXM_SURFACE_FORMAT_R8_UNORM,                    ///<  8 bit per channel, 1 channel unsigned normalized format
 	FFXM_SURFACE_FORMAT_R8_SNORM,					 ///<  8 bit per channel, 1 channel signed normalized format
     FFXM_SURFACE_FORMAT_R8G8_UNORM,                  ///<  8 bit per channel, 2 channel unsigned normalized format
-    FFXM_SURFACE_FORMAT_R32_FLOAT                    ///< 32 bit per channel, 1 channel float format
+    FFXM_SURFACE_FORMAT_R32_FLOAT,                   ///< 32 bit per channel, 1 channel float format
+    FFXM_SURFACE_FORMAT_D24_UNORM_S8_UINT            ///< 24 bit depth + 8 bit stencil (external depth input)
 } FfxmSurfaceFormat;
 
 /// An enumeration of resource usage.

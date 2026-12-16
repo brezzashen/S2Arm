@@ -18,6 +18,8 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+//
+// S2Arm 修改说明（2026-12）：外部深度输入为 D24_UNORM_S8_UINT 时按原格式建深度视图（其余深度目标仍用 D32_SFLOAT），并补该格式的枚举换算。
 
 #include <host/ffxm_interface.h>
 #include <host/ffxm_util.h>
@@ -461,6 +463,7 @@ bool ffxmIsSurfaceFormatSRGB(FfxmSurfaceFormat fmt)
     case (FFXM_SURFACE_FORMAT_R8_UINT):
     case (FFXM_SURFACE_FORMAT_R8G8_UNORM):
     case (FFXM_SURFACE_FORMAT_R32_FLOAT):
+    case (FFXM_SURFACE_FORMAT_D24_UNORM_S8_UINT):
     case (FFXM_SURFACE_FORMAT_UNKNOWN):
         return false;
     default:
@@ -513,6 +516,8 @@ FfxmSurfaceFormat ffxmGetSurfaceFormatFromGamma(FfxmSurfaceFormat fmt)
         return FFXM_SURFACE_FORMAT_R8G8_UNORM;
     case (FFXM_SURFACE_FORMAT_R32_FLOAT):
         return FFXM_SURFACE_FORMAT_R32_FLOAT;
+    case (FFXM_SURFACE_FORMAT_D24_UNORM_S8_UINT):
+        return FFXM_SURFACE_FORMAT_D24_UNORM_S8_UINT;
     case (FFXM_SURFACE_FORMAT_UNKNOWN):
         return FFXM_SURFACE_FORMAT_UNKNOWN;
 
@@ -568,6 +573,8 @@ VkFormat ffxmGetVKSurfaceFormatFromSurfaceFormat(FfxmSurfaceFormat fmt)
         return VK_FORMAT_R8G8_UNORM;
     case(FFXM_SURFACE_FORMAT_R32_FLOAT):
         return VK_FORMAT_R32_SFLOAT;
+    case(FFXM_SURFACE_FORMAT_D24_UNORM_S8_UINT):
+        return VK_FORMAT_D24_UNORM_S8_UINT;
     case(FFXM_SURFACE_FORMAT_UNKNOWN):
         return VK_FORMAT_UNDEFINED;
 
@@ -623,6 +630,8 @@ VkFormat ffxmGetVKUAVFormatFromSurfaceFormat(FfxmSurfaceFormat fmt)
         return VK_FORMAT_R8G8_UNORM;
     case(FFXM_SURFACE_FORMAT_R32_FLOAT):
         return VK_FORMAT_R32_SFLOAT;
+    case(FFXM_SURFACE_FORMAT_D24_UNORM_S8_UINT):
+        return VK_FORMAT_D24_UNORM_S8_UINT;
     case(FFXM_SURFACE_FORMAT_UNKNOWN):
         return VK_FORMAT_UNDEFINED;
 
@@ -1793,7 +1802,10 @@ FfxmErrorCode RegisterResourceVK(
         }
 
         imageViewCreateInfo.image = backendResource->imageResource;
-        imageViewCreateInfo.format = (backendResource->resourceDescription.usage & FFXM_RESOURCE_USAGE_DEPTHTARGET) ? VK_FORMAT_D32_SFLOAT : ffxmGetVKSurfaceFormatFromSurfaceFormat(backendResource->resourceDescription.format);
+        // 外部深度输入：D24S8 用原格式视图（深度面采样仍取深度值），其余深度目标按 D32 视图。
+        imageViewCreateInfo.format = (backendResource->resourceDescription.usage & FFXM_RESOURCE_USAGE_DEPTHTARGET)
+            ? (backendResource->resourceDescription.format == FFXM_SURFACE_FORMAT_D24_UNORM_S8_UINT ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT)
+            : ffxmGetVKSurfaceFormatFromSurfaceFormat(backendResource->resourceDescription.format);
         imageViewCreateInfo.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
         imageViewCreateInfo.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
         imageViewCreateInfo.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
