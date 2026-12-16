@@ -41,6 +41,7 @@ static int g_flag_sgsr2;         // 调试开关 dlss_sgsr2：本夹具核自研
 int nvn_plat_flag(const char *n,int d){
     if (n && !strcmp(n, "nvn_tensor_standin")) return g_flag_standin;
     if (n && !strcmp(n, "dlss_sgsr2")) return g_flag_sgsr2;
+    if (n && !strcmp(n, "dlss_armasr")) return 0;   // 宿主机夹具不链 Arm ASR 泛型库，核 SGSR2 / 自研路径
     return d;
 }
 const char *nvn_plat_dir(int which) { (void)which; return NULL; }

@@ -10,18 +10,26 @@
 //   纯空间放大在静止场景仍逐帧随 jitter 抖动（真机 960x432 录像：相邻帧 >10 亮度差像素 8.5%），时域累积后 0.2%。
 #pragma weak nvn_gpu_dlss_temporal
 #pragma weak nvn_gpu_dlss_sgsr2
+#pragma weak nvn_gpu_dlss_armasr
 #ifndef S2A_DLSS_SGSR2
 #define S2A_DLSS_SGSR2 1
+#endif
+#ifndef S2A_DLSS_ARMASR
+#define S2A_DLSS_ARMASR 1
 #endif
 #if S2A_DLSS_SGSR2
 // 实验开关（debug.s2a.dlss_sgsr2，缺省 1 = 本实验分支用 SGSR2；=0 回退后续时域 / 空间路径）
 static int dlss_sgsr2_on(void) { return nvn_plat_flag("dlss_sgsr2", 1) != 0; }
 #endif
+#if S2A_DLSS_ARMASR
+// 实验开关（debug.s2a.dlss_armasr，缺省 1 = 本实验分支优先用 Arm ASR；=0 跳过它）
+static int dlss_armasr_on(void) { return nvn_plat_flag("dlss_armasr", 1) != 0; }
+#endif
 
 struct dlss_tmp { nvn_gpu_tex t; nvn_gpu_view v; uint32_t w, h; };
 static struct dlss_tmp g_dlss_tmp[4];
 static unsigned g_dlss_tmp_n;
-static uint32_t g_dlss_said;   // 日志去重位：0/1 输入 / 输出视图、2 区域不成立、3 退线性 blit、4 首行空间、5 首行时域、6 时域回落空间、7 首行 SGSR2
+static uint32_t g_dlss_said;   // 日志去重位：0/1 输入 / 输出视图、2 区域不成立、3 退线性 blit、4 首行空间、5 首行时域、6 时域回落空间、7 首行 SGSR2、8 首行 Arm ASR
 
 // 每个 DLSS 网络一份历史（最多 4 个网络 / 动态分辨率改尺寸时换图并清历史）。
 //   cur = 最近一帧写出的槽（0/1）；-1 = 还没写过。每次求值读 cur、写 1-cur，再翻转。
@@ -169,8 +177,8 @@ static struct dlss_hist *dlss_hist_get(uint64_t network, uint32_t w, uint32_t h,
     return s;
 }
 
-#if S2A_DLSS_SGSR2
-// SGSR2 需要的 render 尺寸内部图（RGBA16F + R32UI）与 display 尺寸 scene_out；按需一次性建。
+#if S2A_DLSS_SGSR2 || S2A_DLSS_ARMASR
+// 超分内部图（SGSR2 的 RGBA16F + R32UI；Arm ASR 只需要可采样/可作为颜色附件的 scene_out）；按需一次性建。
 static int dlss_hist_ensure_sgsr2(struct dlss_hist *s, uint32_t rw, uint32_t rh) {
     if (s->md_t && s->cl_t && s->scene_t) return 1;
     nvn_gpu_err e = {0};
@@ -182,6 +190,7 @@ static int dlss_hist_ensure_sgsr2(struct dlss_hist *s, uint32_t rw, uint32_t rh)
     d.d.format = NVN_FORMAT_R32UI;
     if (!nvn_gpu_ok(nvn_gpu_tex_create(&d, &s->cl_t, &e)) || !nvn_gpu_ok(nvn_gpu_view_create(s->cl_t, NULL, &s->cl_v, &e))) goto fail;
     d.d.format = NVN_FORMAT_RGBA16F; d.d.width = s->w; d.d.height = s->h;
+    d.usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_STORAGE | NVN_GPU_TEX_RENDER;   // Arm ASR 的 accumulate 以颜色附件写 scene_t
     if (!nvn_gpu_ok(nvn_gpu_tex_create(&d, &s->scene_t, &e)) || !nvn_gpu_ok(nvn_gpu_view_create(s->scene_t, NULL, &s->scene_v, &e))) goto fail;
     return 1;
 fail:
@@ -272,50 +281,88 @@ void rp_op_dlss(nvn_gpu_cmd c, const p_dlss *d, const void *rec) {
         }
         if (dv && mv) {
             const uint32_t rw = (uint32_t)sr[2], rh = (uint32_t)sr[3];
-            int via_sgsr2 = 0;
-#if S2A_DLSS_SGSR2
-            const int sgsr2_shape_ok = dlss_sgsr2_on() && nvn_gpu_dlss_sgsr2 && sr[0] == 0 && sr[1] == 0 && (uint32_t)sr[2] == iw && (uint32_t)sr[3] == ih &&
+            int via_upscaler = 0;
+            const int full_shape_ok = sr[0] == 0 && sr[1] == 0 && (uint32_t)sr[2] == iw && (uint32_t)sr[3] == ih &&
                 drect[0] == 0 && drect[1] == 0 && (uint32_t)drect[2] == diw && (uint32_t)drect[3] == dih &&
                 mrect[0] == 0 && mrect[1] == 0 && (uint32_t)mrect[2] == miw && (uint32_t)mrect[3] == mih &&
                 dr[0] == 0 && dr[1] == 0 && (uint32_t)dr[2] == ow_tex && (uint32_t)dr[3] == oh_tex;
-            struct dlss_hist *hs2 = sgsr2_shape_ok ? dlss_hist_get(d->network, (uint32_t)dr[2], (uint32_t)dr[3], rw, rh,
-                                                                   d->flags, (uint32_t)tc->d.format, (uint32_t)to->d.format) : NULL;
-            if (hs2 && dlss_hist_ensure_sgsr2(hs2, rw, rh)) {
-                nvn_gpu_sgsr2_params sp; memset(&sp, 0, sizeof sp);
-                sp.render_w = rw; sp.render_h = rh; sp.display_w = (uint32_t)dr[2]; sp.display_h = (uint32_t)dr[3];
-                sp.jitter[0] = d->jitter[0]; sp.jitter[1] = d->jitter[1];
-                sp.motion_to_ndc[0] = -2.0f * d->mv_scale[0] / (float)rw;
-                sp.motion_to_ndc[1] =  2.0f * d->mv_scale[1] / (float)rh;
-                sp.pre_exposure = d->pre_exposure > 0.0f ? d->pre_exposure : 1.0f;
-                sp.camera_fov_h = 1.0f; sp.min_lerp = 0.3f; sp.same_camera = 1;
-                const int reset = d->reset || hs2->cur < 0;
-                sp.reset = (uint32_t)(reset ? 1 : 0);
-                const int dst = hs2->cur == 0 ? 1 : 0;
-                const int src = hs2->cur >= 0 ? hs2->cur : 1 - dst;
-                if (nvn_gpu_dlss_sgsr2(c, sv, dv, mv, hs2->md_v, hs2->cl_v, hs2->v[src], hs2->v[dst], hs2->scene_v, &sp)) {
-                    NVNcopyRegion a = {0, 0, 0, dr[2], dr[3], 1}, b = {dr[0], dr[1], 0, dr[2], dr[3], 1};
-                    nvn_gpu_blit(c, hs2->scene_v, &a, ov, &b, 0);
-                    hs2->cur = dst;
-                    done = 1; via_temporal = 1; via_sgsr2 = 1;
-                    if (!(g_dlss_said & (1u << 7))) {
-                        g_dlss_said |= 1u << 7;
-                        char b[280];
-                        snprintf(b, sizeof b, "DLSS 求值：SGSR2 两遍时域放大 %dx%d → %dx%d（raw motion、反向深度、fov_h %.1f；jitter %.3f,%.3f mvscale %.1f,%.1f）",
-                                 rw, rh, (uint32_t)dr[2], (uint32_t)dr[3], sp.camera_fov_h, d->jitter[0], d->jitter[1], d->mv_scale[0], d->mv_scale[1]);
-                        nvn_plat_log(NVN_PLAT_LOG_INFO, "dlss", b);
+#if S2A_DLSS_ARMASR
+            if (!via_upscaler && dlss_armasr_on() && nvn_gpu_dlss_armasr && full_shape_ok) {
+                struct dlss_hist *hsa = dlss_hist_get(d->network, (uint32_t)dr[2], (uint32_t)dr[3], rw, rh,
+                                                      d->flags, (uint32_t)tc->d.format, (uint32_t)to->d.format);
+                if (hsa && dlss_hist_ensure_sgsr2(hsa, rw, rh)) {
+                    nvn_gpu_armasr_params ap; memset(&ap, 0, sizeof ap);
+                    ap.render_w = rw; ap.render_h = rh; ap.display_w = (uint32_t)dr[2]; ap.display_h = (uint32_t)dr[3];
+                    ap.jitter[0] = d->jitter[0]; ap.jitter[1] = d->jitter[1];
+                    ap.motion_scale[0] = d->mv_scale[0]; ap.motion_scale[1] = d->mv_scale[1];
+                    ap.pre_exposure = d->pre_exposure > 0.0f ? d->pre_exposure : 1.0f;
+                    ap.frame_time_ms = 1000.0f / 30.0f;   // 本作实测约 30 fps；p_dlss 无帧间隔字段
+                    // 反向深度（近=1 远=0）：Arm ASR 的相机参数校验按 cameraNear > cameraFar 传（数学上按 min/max 取近远）。
+                    ap.camera_near = 1000.0f; ap.camera_far = 0.1f;
+                    ap.camera_fov_vertical = 1.0f;   // p_dlss 无相机矩阵/FOV，按常用 16:9 视场近似
+                    ap.reset = (uint32_t)((d->reset || hsa->cur < 0) ? 1 : 0);
+                    const int dst = hsa->cur == 0 ? 1 : 0;
+                    if (nvn_gpu_dlss_armasr(c, sv, dv, mv, hsa->scene_v, &ap)) {
+                        NVNcopyRegion a = {0, 0, 0, dr[2], dr[3], 1}, b = {dr[0], dr[1], 0, dr[2], dr[3], 1};
+                        nvn_gpu_blit(c, hsa->scene_v, &a, ov, &b, 0);
+                        hsa->cur = dst;
+                        done = 1; via_temporal = 1; via_upscaler = 1;
+                        if (!(g_dlss_said & (1u << 8))) {
+                            g_dlss_said |= 1u << 8;
+                            char b[300];
+                            snprintf(b, sizeof b, "DLSS 求值：Arm ASR FSR2 时域超分 %dx%d → %dx%d（HDR、反向深度、自动曝光、Performance；jitter %.3f,%.3f mvscale %.1f,%.1f）",
+                                     rw, rh, (uint32_t)dr[2], (uint32_t)dr[3], d->jitter[0], d->jitter[1], d->mv_scale[0], d->mv_scale[1]);
+                            nvn_plat_log(NVN_PLAT_LOG_INFO, "dlss", b);
+                        }
+                    } else if (!(g_dlss_said & (1u << 6))) {
+                        g_dlss_said |= 1u << 6;
+                        nvn_plat_log(NVN_PLAT_LOG_WARN, "dlss", "DLSS：Arm ASR 核不可用，回落后续路径");
                     }
-                } else if (!(g_dlss_said & (1u << 6))) {
+                } else if (!hsa && !(g_dlss_said & (1u << 6))) {
                     g_dlss_said |= 1u << 6;
-                    nvn_plat_log(NVN_PLAT_LOG_WARN, "dlss", "DLSS：SGSR2 核不可用，回落后续时域 / 空间路径");
+                    nvn_plat_log(NVN_PLAT_LOG_RED, "dlss", "DLSS：Arm ASR 内部图建不出，回落后续路径");
                 }
-            } else if (nvn_gpu_dlss_sgsr2 && sgsr2_shape_ok && !hs2 && !(g_dlss_said & (1u << 6))) {
-                g_dlss_said |= 1u << 6;
-                nvn_plat_log(NVN_PLAT_LOG_RED, "dlss", "DLSS：SGSR2 内部图建不出，回落后续路径");
             }
-#else
-            (void)rw; (void)rh;
 #endif
-            if (!via_sgsr2) {
+#if S2A_DLSS_SGSR2
+            if (!via_upscaler && dlss_sgsr2_on() && nvn_gpu_dlss_sgsr2 && full_shape_ok) {
+                struct dlss_hist *hs2 = dlss_hist_get(d->network, (uint32_t)dr[2], (uint32_t)dr[3], rw, rh,
+                                                      d->flags, (uint32_t)tc->d.format, (uint32_t)to->d.format);
+                if (hs2 && dlss_hist_ensure_sgsr2(hs2, rw, rh)) {
+                    nvn_gpu_sgsr2_params sp; memset(&sp, 0, sizeof sp);
+                    sp.render_w = rw; sp.render_h = rh; sp.display_w = (uint32_t)dr[2]; sp.display_h = (uint32_t)dr[3];
+                    sp.jitter[0] = d->jitter[0]; sp.jitter[1] = d->jitter[1];
+                    sp.motion_to_ndc[0] = -2.0f * d->mv_scale[0] / (float)rw;
+                    sp.motion_to_ndc[1] =  2.0f * d->mv_scale[1] / (float)rh;
+                    sp.pre_exposure = d->pre_exposure > 0.0f ? d->pre_exposure : 1.0f;
+                    sp.camera_fov_h = 1.0f; sp.min_lerp = 0.3f; sp.same_camera = 1;
+                    const int reset = d->reset || hs2->cur < 0;
+                    sp.reset = (uint32_t)(reset ? 1 : 0);
+                    const int dst = hs2->cur == 0 ? 1 : 0;
+                    const int src = hs2->cur >= 0 ? hs2->cur : 1 - dst;
+                    if (nvn_gpu_dlss_sgsr2(c, sv, dv, mv, hs2->md_v, hs2->cl_v, hs2->v[src], hs2->v[dst], hs2->scene_v, &sp)) {
+                        NVNcopyRegion a = {0, 0, 0, dr[2], dr[3], 1}, b = {dr[0], dr[1], 0, dr[2], dr[3], 1};
+                        nvn_gpu_blit(c, hs2->scene_v, &a, ov, &b, 0);
+                        hs2->cur = dst;
+                        done = 1; via_temporal = 1; via_upscaler = 1;
+                        if (!(g_dlss_said & (1u << 7))) {
+                            g_dlss_said |= 1u << 7;
+                            char b[280];
+                            snprintf(b, sizeof b, "DLSS 求值：SGSR2 两遍时域放大 %dx%d → %dx%d（raw motion、反向深度、fov_h %.1f；jitter %.3f,%.3f mvscale %.1f,%.1f）",
+                                     rw, rh, (uint32_t)dr[2], (uint32_t)dr[3], sp.camera_fov_h, d->jitter[0], d->jitter[1], d->mv_scale[0], d->mv_scale[1]);
+                            nvn_plat_log(NVN_PLAT_LOG_INFO, "dlss", b);
+                        }
+                    } else if (!(g_dlss_said & (1u << 6))) {
+                        g_dlss_said |= 1u << 6;
+                        nvn_plat_log(NVN_PLAT_LOG_WARN, "dlss", "DLSS：SGSR2 核不可用，回落后续时域 / 空间路径");
+                    }
+                } else if (!hs2 && !(g_dlss_said & (1u << 6))) {
+                    g_dlss_said |= 1u << 6;
+                    nvn_plat_log(NVN_PLAT_LOG_RED, "dlss", "DLSS：SGSR2 内部图建不出，回落后续路径");
+                }
+            }
+#endif
+            if (!via_upscaler) {
                 struct dlss_hist *hs = dlss_hist_get(d->network, (uint32_t)dr[2], (uint32_t)dr[3], 0, 0,
                                                      d->flags, (uint32_t)tc->d.format, (uint32_t)to->d.format);
                 if (hs) {

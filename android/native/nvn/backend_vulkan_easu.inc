@@ -117,6 +117,7 @@ static void easu_fb_clear_locked(void) {
 static void tensor_close_locked(void);
 static void dlss_close_locked(void);
 static void sgsr2_close_locked(void);
+static void armasr_close_locked(void);
 static void easu_close(void) {
     pthread_mutex_lock(&g_easu_mu);
     easu_fb_clear_locked();
@@ -137,6 +138,7 @@ static void easu_close(void) {
     tensor_close_locked();   // 张量核顶替的两个计算核（本文件末尾）
     dlss_close_locked();     // DLSS 时域超分核
     sgsr2_close_locked();    // Snapdragon GSR 2 两遍 compute（实验）
+    armasr_close_locked();   // Arm ASR 泛型库（实验分支）
     pthread_mutex_unlock(&g_easu_mu);
 }
 
@@ -1050,4 +1052,165 @@ int nvn_gpu_dlss_sgsr2(nvn_gpu_cmd ch, nvn_gpu_view color, nvn_gpu_view depth, n
     for (int i = 0; i < 8; i++) cmd_ref(c, all[i], REF_VIEW);
     es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); cmd_desc_invalidate(c, 3); c->desc_point = 0;
     return 1;
+}
+
+
+// ---------- Arm ASR（MIT，FidelityFX FSR2 v2.2.2 派生）泛型库（Android 实验分支；nvn_gpu_dlss_armasr）----------
+// 预编译着色器为 16bit，要求设备启用 VK_KHR_shader_float16_int8 / shaderFloat16（vk_device.c 已开）。
+#if defined(S2A_ANDROID_ARMASR)
+#include "nvn_vk_armasr_bridge.h"
+#endif
+static struct {
+    VkQueryPool pool;
+    double period_ns;
+    int inited;
+    uint32_t slot;
+    uint64_t sum_ns, n;
+} g_armasr_q;
+__attribute__((unused)) static void armasr_q_init_locked(void) {
+    if (g_armasr_q.inited) return;
+    g_armasr_q.inited = 1;
+    VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(g.phys, &pp);
+    uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(g.phys, &nq, NULL);
+    if (!nq) return;
+    VkQueueFamilyProperties *qf = calloc(nq, sizeof *qf);
+    if (!qf) return;
+    vkGetPhysicalDeviceQueueFamilyProperties(g.phys, &nq, qf);
+    uint32_t bits = 0;
+    for (uint32_t i = 0; i < nq; i++) if (qf[i].timestampValidBits > bits) bits = qf[i].timestampValidBits;
+    free(qf);
+    if (!bits || pp.limits.timestampPeriod <= 0.0f) return;
+    VkQueryPoolCreateInfo ci; memset(&ci, 0, sizeof ci);
+    ci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    ci.queryCount = EASU_QSLOTS * 2u;
+    if (vkCreateQueryPool(g.d, &ci, NULL, &g_armasr_q.pool) != VK_SUCCESS) { g_armasr_q.pool = VK_NULL_HANDLE; return; }
+    g_armasr_q.period_ns = (double)pp.limits.timestampPeriod;
+}
+static void armasr_close_locked(void) {
+    if (g_armasr_q.pool) vkDestroyQueryPool(g.d, g_armasr_q.pool, NULL);
+    memset(&g_armasr_q, 0, sizeof g_armasr_q);
+#if defined(S2A_ANDROID_ARMASR)
+    s2a_armasr_release();
+#endif
+}
+
+#if defined(S2A_ANDROID_ARMASR)
+struct armasr_rec_ctx {
+    VkImage color, depth, motion, output;
+    s2a_armasr_params ap;
+    int ok;
+};
+static void armasr_record_cb(void *user, VkCommandBuffer cb) {
+    struct armasr_rec_ctx *r = user;
+    r->ok = s2a_armasr_record(cb, r->color, r->depth, r->motion, r->output, &r->ap);
+    free(r);
+}
+#endif
+
+int nvn_gpu_dlss_armasr(nvn_gpu_cmd ch, nvn_gpu_view color, nvn_gpu_view depth, nvn_gpu_view motion,
+                        nvn_gpu_view output, const nvn_gpu_armasr_params *pp) {
+    struct nvn_gpu_cmd_s *c = ch;
+    if (!c || !rc_is(c->sticky, NVN_GPU_OK) || !pp) return 0;
+    if (c->in_pass) { set_sticky(c, NVN_GPU_E_ORDER, "Arm ASR 在通道内"); return 0; }
+#if !defined(S2A_ANDROID_ARMASR)
+    (void)color; (void)depth; (void)motion; (void)output; (void)pp;
+    return 0;
+#else
+    struct nvn_gpu_view_s *vin[3] = {color, depth, motion};
+    for (int i = 0; i < 3; i++) {
+        if (!vin[i] || !vin[i]->tex || vin[i]->type != VK_IMAGE_VIEW_TYPE_2D || vin[i]->tex->samples != 1 ||
+            !(vin[i]->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+            set_sticky(c, NVN_GPU_E_ARG, "Arm ASR：输入 %d 不是可采样二维视图", i); return 0;
+        }
+    }
+    if (!output || !output->tex || output->type != VK_IMAGE_VIEW_TYPE_2D || output->tex->samples != 1 ||
+        !(output->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !(output->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
+        output->format != VK_FORMAT_R16G16B16A16_SFLOAT) {
+        set_sticky(c, NVN_GPU_E_ARG, "Arm ASR：输出不是可采样 RGBA16F 颜色附件"); return 0;
+    }
+    if (!pp->render_w || !pp->render_h || !pp->display_w || !pp->display_h) { set_sticky(c, NVN_GPU_E_ARG, "Arm ASR：尺寸为 0"); return 0; }
+    for (int i = 0; i < 3; i++) {
+        struct nvn_gpu_tex_s *t = vin[i]->tex;
+        if ((t->w >> vin[i]->base_level) < pp->render_w || (t->h >> vin[i]->base_level) < pp->render_h) {
+            set_sticky(c, NVN_GPU_E_ARG, "Arm ASR：输入图 %d 小于 render 尺寸", i); return 0;
+        }
+    }
+    if ((output->tex->w >> output->base_level) < pp->display_w || (output->tex->h >> output->base_level) < pp->display_h) {
+        set_sticky(c, NVN_GPU_E_ARG, "Arm ASR：输出图小于 display 尺寸"); return 0;
+    }
+    const VkFormat fc = color->tex->format, fd = depth->tex->format, fm = motion->tex->format;
+    if ((fc != VK_FORMAT_B10G11R11_UFLOAT_PACK32 && fc != VK_FORMAT_R16G16B16A16_SFLOAT) ||
+        fd != VK_FORMAT_D32_SFLOAT || fm != VK_FORMAT_R16G16_SFLOAT) {
+        set_sticky(c, NVN_GPU_E_ARG, "Arm ASR：输入格式不支持（色 %d 深 %d 运动 %d）", (int)fc, (int)fd, (int)fm); return 0;
+    }
+
+    if (!s2a_armasr_prepare(g.d, g.phys, vkGetDeviceProcAddr, pp->render_w, pp->render_h, pp->display_w, pp->display_h)) return 0;
+    if (c->wb_active) xfer_batch_flush(c);
+    if (c->tb_active) tex_batch_flush(c);
+    full_barrier(c);
+    image_barrier(c, color->tex, VK_IMAGE_LAYOUT_GENERAL);
+    image_barrier(c, depth->tex, VK_IMAGE_LAYOUT_GENERAL);
+    image_barrier(c, motion->tex, VK_IMAGE_LAYOUT_GENERAL);
+    image_barrier(c, output->tex, VK_IMAGE_LAYOUT_GENERAL);
+
+    pthread_mutex_lock(&g_easu_mu);
+    armasr_q_init_locked();
+    VkQueryPool qp = g_armasr_q.pool;
+    const uint32_t qs = g_armasr_q.slot % EASU_QSLOTS;
+    pthread_mutex_unlock(&g_easu_mu);
+    if (qp && g_armasr_q.slot > 0) {
+        const uint32_t prev = (g_armasr_q.slot + EASU_QSLOTS - 1u) % EASU_QSLOTS;
+        uint64_t r[2] = {0, 0};
+        if (vkGetQueryPoolResults(g.d, qp, prev * 2u, 2, sizeof r, r, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && r[1] > r[0]) {
+            g_armasr_q.sum_ns += (uint64_t)((double)(r[1] - r[0]) * g_armasr_q.period_ns);
+            if (++g_armasr_q.n >= 300) {
+                char b[280];
+                snprintf(b, sizeof b, "Arm ASR FSR2 GPU 时间（近 %llu 帧平均，%ux%u → %ux%u，Performance）：%.3f 毫秒（只含 FSR2 各 pass，不含上屏 blit）",
+                         (unsigned long long)g_armasr_q.n, pp->render_w, pp->render_h, pp->display_w, pp->display_h,
+                         (double)g_armasr_q.sum_ns / (double)g_armasr_q.n / 1e6);
+                nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);
+                g_armasr_q.sum_ns = 0; g_armasr_q.n = 0;
+            }
+        }
+    }
+
+    s2a_armasr_params ap;
+    memset(&ap, 0, sizeof ap);
+    ap.render_w = pp->render_w; ap.render_h = pp->render_h;
+    ap.display_w = pp->display_w; ap.display_h = pp->display_h;
+    ap.jitter[0] = pp->jitter[0]; ap.jitter[1] = pp->jitter[1];
+    ap.motion_scale[0] = pp->motion_scale[0]; ap.motion_scale[1] = pp->motion_scale[1];
+    ap.pre_exposure = pp->pre_exposure > 0.0f ? pp->pre_exposure : 1.0f;
+    ap.frame_time_ms = pp->frame_time_ms;
+    ap.camera_near = pp->camera_near; ap.camera_far = pp->camera_far;
+    ap.camera_fov_vertical = pp->camera_fov_vertical;
+    ap.reset = pp->reset;
+    ap.vk_fmt_color = (int)fc; ap.vk_fmt_depth = (int)fd; ap.vk_fmt_motion = (int)fm;
+    ap.vk_fmt_output = (int)output->format;
+
+    if (qp) {
+        vkCmdResetQueryPool(c->cb, qp, qs * 2u, 2);
+        vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, qs * 2u);
+    }
+    struct armasr_rec_ctx *rc = calloc(1, sizeof *rc);
+    if (!rc) { set_sticky(c, NVN_GPU_E_OOM, "Arm ASR 录制参数分配失败"); return 0; }
+    rc->color = color->tex->image; rc->depth = depth->tex->image;
+    rc->motion = motion->tex->image; rc->output = output->tex->image;
+    rc->ap = ap; rc->ok = 0;
+    const int queued = vk_dq_call(c->cb, armasr_record_cb, rc);
+    if (!queued) armasr_record_cb(rc, c->cb);
+    if (qp) {
+        full_barrier(c);
+        vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, qs * 2u + 1u);
+        g_armasr_q.slot++;
+    }
+    cmd_ref(c, color, REF_VIEW);
+    cmd_ref(c, depth, REF_VIEW);
+    cmd_ref(c, motion, REF_VIEW);
+    cmd_ref(c, output, REF_VIEW);
+    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); cmd_desc_invalidate(c, 3); c->desc_point = 0;
+    return 1;
+#endif
 }

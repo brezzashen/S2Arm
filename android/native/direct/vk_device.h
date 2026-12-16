@@ -78,6 +78,10 @@ struct s2a_vk_device {
     int pipeline_creation_cache_control_enabled; // VK_EXT_pipeline_creation_cache_control + pipelineCreationCacheControl 已启用（非阻塞缓存命中探测）
     int imageless_framebuffer_enabled;   // 逻辑设备实际开启 KHR 扩展及 imagelessFramebuffer 特性。
     int image_format_list_enabled;   // 启用了 VK_KHR_image_format_list（应用 apiVersion 1.1，1.2 核心的格式列表结构要靠这条扩展；保 Adreno UBWC 用）
+    // 实验分支 Arm ASR：VK_KHR_shader_float16_int8 + shaderFloat16 真启用（预编译 FSR2 着色器带 Float16/Int16 能力）。
+    int shader_float16_enabled;
+    int spirv_1_4_enabled;               // VK_KHR_spirv_1_4：预编译 FSR2 着色器是 SPIR-V 1.4
+    int shader_subgroup_ext_types_enabled; // VK_KHR_shader_subgroup_extended_types：16 位子组交换
     // VK_EXT_custom_border_color 已启用且 customBorderColors 特性开着：CLAMP_TO_BORDER 的采样器可用任意边框色（#976）。
     // custom_border_without_format：customBorderColorWithoutFormat 也开着，建采样器时可以不给视图格式。
     // custom_border_max：maxCustomBorderColorSamplers，同时存活的自定义边框色 VkSampler 个数上限。

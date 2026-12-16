@@ -717,6 +717,38 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     // VK_EXT_memory_budget：只读 heap usage/budget 监控（暂存预触只读余量，不参与淘汰）。
     out->memory_budget_enabled = has_device_extension(out->physical, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (out->memory_budget_enabled) device_ext[device_ext_count++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
+    // 实验分支 Arm ASR：预编译 FSR2 着色器需要 Float16/Int16；扩展 advertise 且 shaderFloat16 支持时真启用（缺就不启用，由 Arm ASR 路径报红回落）。
+    out->shader_float16_enabled = 0;
+    if (has_device_extension(out->physical, "VK_KHR_shader_float16_int8")) {
+        VkPhysicalDeviceShaderFloat16Int8Features f16q = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+        VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f16q};
+        vkGetPhysicalDeviceFeatures2(out->physical, &q);
+        if (f16q.shaderFloat16 == VK_TRUE) {
+            out->shader_float16_enabled = 1;
+            device_ext[device_ext_count++] = "VK_KHR_shader_float16_int8";
+        }
+    }
+    out->spirv_1_4_enabled = has_device_extension(out->physical, "VK_KHR_spirv_1_4") &&
+                             has_device_extension(out->physical, "VK_KHR_shader_float_controls");
+    if (out->spirv_1_4_enabled) {
+        device_ext[device_ext_count++] = "VK_KHR_shader_float_controls";
+        device_ext[device_ext_count++] = "VK_KHR_spirv_1_4";
+    }
+    out->shader_subgroup_ext_types_enabled = 0;
+    if (has_device_extension(out->physical, "VK_KHR_shader_subgroup_extended_types")) {
+        VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures sgq = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES};
+        VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &sgq};
+        vkGetPhysicalDeviceFeatures2(out->physical, &q);
+        if (sgq.shaderSubgroupExtendedTypes == VK_TRUE) {
+            out->shader_subgroup_ext_types_enabled = 1;
+            device_ext[device_ext_count++] = "VK_KHR_shader_subgroup_extended_types";
+        }
+    }
+    S2A_DLOG("[s2a] vk shader float16: enabled=%d (shaderInt16=%d) spirv_1_4=%d subgroup_ext_types=%d\n",
+             out->shader_float16_enabled, enabled_features.shaderInt16 ? 1 : 0, out->spirv_1_4_enabled,
+             out->shader_subgroup_ext_types_enabled);
     out->device_extension_count = device_ext_count;
 
     // #975：NVN 16 位打包格式的路由（格式表在 nvn_vk_format.c 的 k_p16，弱引用同 #398 深度替换）。
@@ -844,6 +876,21 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     if (gpl.graphicsPipelineLibrary) {
         gpl.pNext = (void *)device_info.pNext;
         device_info.pNext = &gpl;
+    }
+    VkPhysicalDeviceShaderFloat16Int8Features f16_enabled = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+    if (out->shader_float16_enabled) {
+        f16_enabled.shaderFloat16 = VK_TRUE;
+        f16_enabled.shaderInt8 = VK_FALSE;
+        f16_enabled.pNext = (void *)device_info.pNext;
+        device_info.pNext = &f16_enabled;
+    }
+    VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures sg_enabled = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES};
+    if (out->shader_subgroup_ext_types_enabled) {
+        sg_enabled.shaderSubgroupExtendedTypes = VK_TRUE;
+        sg_enabled.pNext = (void *)device_info.pNext;
+        device_info.pNext = &sg_enabled;
     }
     VkResult device_result = vkCreateDevice(out->physical, &device_info, NULL, &out->device);
     if (gpl.graphicsPipelineLibrary &&

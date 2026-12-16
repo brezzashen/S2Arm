@@ -101,6 +101,34 @@ if(ANDROID)
         target_compile_definitions(s2arm_android PRIVATE S2A_ANDROID_VK_BACKEND_NVK=1)
         # S2A_ANDROID_VK_BACKEND_NVN_VK 是历史名，代码里的含义是「不是已删除的 d2r 旧引擎」（vk_device.c 的必需特性表），照旧定义。
         target_compile_definitions(s2arm_android PRIVATE S2A_ANDROID_VK_ENGINE=1 S2A_ANDROID_VK_BACKEND_NVN_VK=1)
+        # 实验分支 Arm ASR（MIT）：泛型库 + Vulkan 后端 + C++ 桥，只在 Android 目标编入；宿主机夹具不链。
+        set(s2a_armasr_sources
+            native/nvn/nvn_vk_armasr_bridge.cpp
+            third_party/arm_asr/src/shared/ffxm_assert.cpp
+            third_party/arm_asr/src/shared/ffxm_object_management.cpp
+            third_party/arm_asr/src/components/fsr2/ffxm_fsr2.cpp
+            third_party/arm_asr/src/backends/vk/ffxm_vk.cpp
+            third_party/arm_asr/src/backends/vk/ffxm_hash.cpp
+            third_party/arm_asr/src/backends/shared/ffxm_shader_blobs.cpp
+            third_party/arm_asr/src/backends/shared/blob_accessors/ffxm_fsr2_shaderblobs.cpp)
+        target_sources(s2arm_android PRIVATE ${s2a_armasr_sources})
+        target_compile_definitions(s2arm_android PRIVATE S2A_ANDROID_ARMASR=1)
+        target_include_directories(s2arm_android PRIVATE
+            third_party/arm_asr
+            third_party/arm_asr/include
+            third_party/arm_asr/include/host
+            third_party/arm_asr/include/host/backends/vk
+            third_party/arm_asr/include/gpu
+            third_party/arm_asr/src
+            third_party/arm_asr/src/components
+            third_party/arm_asr/src/components/fsr2
+            third_party/arm_asr/src/backends/vk
+            third_party/arm_asr/src/backends/shared
+            third_party/arm_asr/src/backends/shared/blob_accessors/prebuilt_shaders)
+        set_source_files_properties(${s2a_armasr_sources} PROPERTIES
+            CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON
+            COMPILE_DEFINITIONS "FFXM_FSR=1"
+            COMPILE_FLAGS "-include cwchar -Wno-error")
     endif()
     # The JNI ABI this library is built against (native/jni_abi.py over the Java native declarations), a
     # build-time output: a change of either Java source regenerates it before bridge.cpp compiles.

@@ -87,6 +87,8 @@ abstract class ThirdPartyLicenseAssetsTask extends DefaultTask {
     @InputFile abstract RegularFileProperty getAdrenotoolsLicense()
     @InputFile abstract RegularFileProperty getLinkernsbypassLicense()
     @InputFile abstract RegularFileProperty getFsrLicense()
+    @InputFile abstract RegularFileProperty getSgsr2License()
+    @InputFile abstract RegularFileProperty getArmAsrLicense()
     @InputFile abstract RegularFileProperty getCapstoneLicense()
     @InputFile abstract RegularFileProperty getCapstoneLlvmLicense()
     @InputFile abstract RegularFileProperty getLz4License()
@@ -101,6 +103,10 @@ abstract class ThirdPartyLicenseAssetsTask extends DefaultTask {
         new File(licenses, 'liblinkernsbypass-LICENSE.txt').bytes = linkernsbypassLicense.get().asFile.bytes
         // AMD FidelityFX FSR1 EASU (MIT): 着色器在每个包里，所以这份许可也总在包里。
         new File(licenses, 'easu-fsr1-LICENSE.txt').bytes = fsrLicense.get().asFile.bytes
+        // Qualcomm Snapdragon GSR 2 (BSD-3-Clause): 实验分支编入 SGSR2 两遍 compute 着色器。
+        new File(licenses, 'sgsr2-LICENSE.txt').bytes = sgsr2License.get().asFile.bytes
+        // Arm ASR / FidelityFX FSR2 generic library (MIT): 实验分支编入 Arm ASR 泛型库与预编译着色器。
+        new File(licenses, 'arm-asr-MIT.txt').bytes = armAsrLicense.get().asFile.bytes
         // 游戏库静态链的改写器（运行时现场改写 NRO）：Capstone / LZ4 的许可副本在 runtime/rewriter/LICENSES/（verify-apk.py 按库里的标记逐字节核）
         new File(licenses, 'capstone-LICENSE.txt').bytes = capstoneLicense.get().asFile.bytes
         new File(licenses, 'capstone-LLVM-LICENSE.txt').bytes = capstoneLlvmLicense.get().asFile.bytes
@@ -113,6 +119,8 @@ def thirdPartyLicenseAssets = tasks.register('thirdPartyLicenseAssets', ThirdPar
     adrenotoolsLicense.set(layout.file(provider { file("${rootDir}/third_party/libadrenotools/LICENSE") }))
     linkernsbypassLicense.set(layout.file(provider { file("${rootDir}/third_party/libadrenotools/lib/linkernsbypass/LICENSE") }))
     fsrLicense.set(layout.file(provider { file("${rootDir}/third_party/ffx_fsr1/LICENSE.txt") }))
+    sgsr2License.set(layout.file(provider { file("${rootDir}/../graphics/nvn/third_party/sgsr2/LICENSE.txt") }))
+    armAsrLicense.set(layout.file(provider { file("${rootDir}/third_party/arm_asr/LICENSES/MIT.txt") }))
     capstoneLicense.set(layout.file(provider { file("${rootDir}/../runtime/rewriter/LICENSES/capstone.txt") }))
     capstoneLlvmLicense.set(layout.file(provider { file("${rootDir}/../runtime/rewriter/LICENSES/capstone-llvm.txt") }))
     lz4License.set(layout.file(provider { file("${rootDir}/../runtime/rewriter/LICENSES/lz4.txt") }))

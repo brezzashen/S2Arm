@@ -88,6 +88,7 @@ static uint64_t afbc_generation(void) {
 // 弱链接[replay]：nvn_gpu_easu
 // 弱链接[replay]：nvn_gpu_dlss_temporal
 // 弱链接[replay]：nvn_gpu_dlss_sgsr2
+// 弱链接[replay]：nvn_gpu_dlss_armasr
 // 弱链接[replay]：nvn_vk_pipe_demand_kick
 // 弱链接[replay]：nvn_vk_pipe_demand_claim
 // 弱链接[replay]：nvn_vk_pipe_demand_kick_urgent
