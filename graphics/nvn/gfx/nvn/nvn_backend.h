@@ -39,7 +39,7 @@
 extern "C" {
 #endif
 
-#define NVN_GPU_CONTRACT_VERSION 33   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
+#define NVN_GPU_CONTRACT_VERSION 34   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
 /* 定稿 #1（调用形式）：链接期直接调用 nvn_gpu_*。每个平台构建只链一个后端，Metal 3 / 4 的选择留在 Metal 后端内部。
    理由：零间接、可内联；同进程 A/B 对照没有真实消费者，不为它新增注册实体（vickwv 同意）。 */
 
@@ -611,6 +611,25 @@ typedef struct {
 } nvn_gpu_dlss_params;
 int nvn_gpu_dlss_temporal(nvn_gpu_cmd c, nvn_gpu_view color, nvn_gpu_view depth, nvn_gpu_view motion,
                          nvn_gpu_view hist_in, nvn_gpu_view hist_out, const nvn_gpu_dlss_params *p);
+// 可选（Vulkan，实验）：Snapdragon GSR 2 两遍 compute 时域放大器（BSD-3-Clause 改写版：Vulkan 绑定 / 推常量 / raw OP_DLSS 运动向量 / 反向深度）。
+//   color / depth / motion：当前帧输入（可采样二维视图，尺寸 = render_w x render_h）；
+//   motion_depth / color_luma：render 尺寸内部图（RGBA16F / R32UI 可存储视图）；
+//   prev_hist / hist_out / scene_out：display 尺寸内部图（RGBA16F 可存储视图；prev_hist 可采样）。
+//   成功录制返回 1；管线 / 描述符建不出等不录返回 0（调用方回落）；参数不合法置粘滞 ARG 返回 0。
+typedef struct {
+    uint32_t render_w, render_h, display_w, display_h;
+    float jitter[2];
+    float motion_to_ndc[2];   // rawMotion.xy * motion_to_ndc = SGSR2 需要的 NDC (curr - prev)，Y 向上
+    float pre_exposure;
+    float camera_fov_h;
+    float min_lerp;
+    uint32_t same_camera;
+    uint32_t reset;
+} nvn_gpu_sgsr2_params;
+int nvn_gpu_dlss_sgsr2(nvn_gpu_cmd c, nvn_gpu_view color, nvn_gpu_view depth, nvn_gpu_view motion,
+                       nvn_gpu_view motion_depth, nvn_gpu_view color_luma,
+                       nvn_gpu_view prev_hist, nvn_gpu_view hist_out, nvn_gpu_view scene_out,
+                       const nvn_gpu_sgsr2_params *p);
 // 可选：CopyTextureToTexture 单层二维颜色变换。源为多采样浮点或归一化格式，目标为单采样颜色。
 // 源端点可反向，按目标中心选源纹素并平均全部样本。成功录制返回 1，失败令命令段报错并返回 0。
 int nvn_gpu_blit_msaa_color(nvn_gpu_cmd c, nvn_gpu_view src, const NVNcopyRegion *sr,

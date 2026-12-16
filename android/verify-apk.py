@@ -32,6 +32,7 @@ LICENSE_MARKERS = [
     (b'adrenotools-libvulkan', ['assets/licenses/libadrenotools-LICENSE.txt',
                                 'assets/licenses/liblinkernsbypass-LICENSE.txt']),           # BSD-2-Clause
     (b'S2ARM_EASU_ffx_fsr1_mit', ['assets/licenses/easu-fsr1-LICENSE.txt']),                 # AMD FidelityFX FSR1 EASU (MIT)
+    (b'S2ARM_SGSR2_qualcomm_bsd3', ['assets/licenses/sgsr2-LICENSE.txt']),                   # Qualcomm Snapdragon GSR 2 (BSD-3-Clause)
     # 游戏库静态链的改写器（运行时现场改写 NRO，android/native/nro_rewrite.c 的标记）：Capstone（BSD-3-Clause + LLVM 派生部分）/ LZ4（BSD-2-Clause）
     #   改写器自旋锁 / 固定写入轮询规则改编自 nxnative（MIT），同一标记带它的许可
     (b'S2ARM_REWRITER_capstone_lz4', ['assets/licenses/capstone-LICENSE.txt', 'assets/licenses/capstone-LLVM-LICENSE.txt',
@@ -47,6 +48,8 @@ LICENSE_EXACT = [
      HERE / 'third_party/libadrenotools/lib/linkernsbypass/LICENSE'),
     ('assets/licenses/easu-fsr1-LICENSE.txt',
      HERE / 'third_party/ffx_fsr1/LICENSE.txt'),
+    ('assets/licenses/sgsr2-LICENSE.txt',
+     HERE.parent / 'graphics/nvn/third_party/sgsr2/LICENSE.txt'),
     ('assets/licenses/capstone-LICENSE.txt', HERE.parent / 'runtime/rewriter/LICENSES/capstone.txt'),
     ('assets/licenses/capstone-LLVM-LICENSE.txt', HERE.parent / 'runtime/rewriter/LICENSES/capstone-llvm.txt'),
     ('assets/licenses/lz4-LICENSE.txt', HERE.parent / 'runtime/rewriter/LICENSES/lz4.txt'),

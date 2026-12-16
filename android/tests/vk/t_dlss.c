@@ -37,7 +37,12 @@ VkResult nvn_plat_vk_surface_create(VkInstance i,void *w,VkSurfaceKHR *s){(void)
 int nvn_plat_window_size(void *w,uint32_t *x,uint32_t *y){(void)w;(void)x;(void)y;return 0;}
 void nvn_plat_safepoint(void){}
 static int g_flag_standin = 1;   // 调试开关 nvn_tensor_standin 的值（诊断关那一臂置 0）
-int nvn_plat_flag(const char *n,int d){return n && !strcmp(n, "nvn_tensor_standin") ? g_flag_standin : d;}
+static int g_flag_sgsr2;         // 调试开关 dlss_sgsr2：本夹具核自研时域路径（0）
+int nvn_plat_flag(const char *n,int d){
+    if (n && !strcmp(n, "nvn_tensor_standin")) return g_flag_standin;
+    if (n && !strcmp(n, "dlss_sgsr2")) return g_flag_sgsr2;
+    return d;
+}
 const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 // 日志：tensor 类别的行留下来给断言数（红行数、局末统计行）
 static char g_log[64][512]; static unsigned g_nlog;
@@ -426,11 +431,33 @@ int main(void) {
     }
     rp_draw_reset();
 
+    // 10. SGSR2 两遍时域路径（debug.s2a.dlss_sgsr2=1）：常色 P 首帧 reset 输出应为有限非零值并记 GPU 写过，不报红；
+    //     validation 层顺带覆盖新描述符布局 / 推常量 / 两个 compute 管线与内部图屏障。
+    g_flag_sgsr2 = 1;
+    arm_begin(); fill(in_k, P1, NULL, 0, 0, 0, 0); fill_depth(1.0f); fill_motion(0, 0);
+    issue_dlss_op(1, 1, 0, 0, 16, 16, 0x445566778899aabbull);
+    arm_end();
+    {
+        int finite = 1, nonzero = 0;
+        for (int i = 0; i < 32 * 32 * 4; i++) if (!isfinite(g_out[i])) finite = 0;
+        for (int i = 0; i < 32 * 32; i++) if (g_out[i * 4] + g_out[i * 4 + 1] + g_out[i * 4 + 2] > 0.01f) nonzero++;
+        int said_sgsr2 = 0, red = 0;
+        for (unsigned i = 0; i < g_nlog; i++) {
+            if (strstr(g_log[i], "SGSR2 两遍时域放大")) said_sgsr2 = 1;
+            if (!strncmp(g_log[i], "RED ", 4)) red = 1;
+        }
+        line("SGSR2 两遍首帧", finite && nonzero > 0 && said_sgsr2 && !red && n_mark == 1 && mark_serial == game_tex[out_k].serial,
+             "期望 走 SGSR2、RGBA 有限非 0 像素 >0、无红行、记 GPU 写输出图 1 → 实际 finite %d / 非 0 像素 %d / SGSR2 日志 %d / 红行 %d / 记录 GPU 写 %u / 左上 %.4g,%.4g,%.4g,%.4g",
+             finite, nonzero, said_sgsr2, red, n_mark, g_out[0], g_out[1], g_out[2], g_out[3]);
+    }
+    rp_draw_reset();
+    g_flag_sgsr2 = 0;
+
     rp_buf_reset();
     nvn_gpu_buf_release(readback, NULL, NULL);
     for (int k = 0; k < NT; k++) { nvn_gpu_view_release(host_view[k]); nvn_gpu_tex_release(host_tex[k]); }
     GPU(nvn_gpu_close(5000000000ull, &err));
     REQUIRE(!s2a_vk_device_destroy(&device, 1));
-    printf("t_dlss：9 臂，%u 处红\n", failures);
+    printf("t_dlss：10 臂，%u 处红\n", failures);
     return failures ? 1 : 0;
 }

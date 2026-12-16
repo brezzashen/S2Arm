@@ -29,7 +29,7 @@ set +e
 timeout 180 "$out/test" 2>&1 | tee "$out/run.log"
 rc=${PIPESTATUS[0]}
 set -e
-if [ "$rc" -ne 0 ] || ! grep -q 'device: llvmpipe' "$out/run.log" || ! grep -q 't_dlss：9 臂，0 处红' "$out/run.log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/run.log"; then
+if [ "$rc" -ne 0 ] || ! grep -q 'device: llvmpipe' "$out/run.log" || ! grep -q 't_dlss：10 臂，0 处红' "$out/run.log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/run.log"; then
     echo "【红】DLSS 求值安卓接线 Vulkan 验证失败 rc=$rc" >&2
     exit 1
 fi

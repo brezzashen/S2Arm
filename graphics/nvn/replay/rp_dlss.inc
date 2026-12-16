@@ -9,20 +9,31 @@
 //   jitter 为 Halton(2,3)-0.5 输入像素（内容按 +jitter 偏移，采样同向对齐），运动向量按「当前 → 上一帧」存（prev = cur + mvec）。
 //   纯空间放大在静止场景仍逐帧随 jitter 抖动（真机 960x432 录像：相邻帧 >10 亮度差像素 8.5%），时域累积后 0.2%。
 #pragma weak nvn_gpu_dlss_temporal
+#pragma weak nvn_gpu_dlss_sgsr2
+#ifndef S2A_DLSS_SGSR2
+#define S2A_DLSS_SGSR2 1
+#endif
+#if S2A_DLSS_SGSR2
+// 实验开关（debug.s2a.dlss_sgsr2，缺省 1 = 本实验分支用 SGSR2；=0 回退后续时域 / 空间路径）
+static int dlss_sgsr2_on(void) { return nvn_plat_flag("dlss_sgsr2", 1) != 0; }
+#endif
 
 struct dlss_tmp { nvn_gpu_tex t; nvn_gpu_view v; uint32_t w, h; };
 static struct dlss_tmp g_dlss_tmp[4];
 static unsigned g_dlss_tmp_n;
-static uint32_t g_dlss_said;   // 日志去重位：0/1 输入 / 输出视图、2 区域不成立、3 退线性 blit、4 首行空间、5 首行时域、6 时域回落空间
+static uint32_t g_dlss_said;   // 日志去重位：0/1 输入 / 输出视图、2 区域不成立、3 退线性 blit、4 首行空间、5 首行时域、6 时域回落空间、7 首行 SGSR2
 
 // 每个 DLSS 网络一份历史（最多 4 个网络 / 动态分辨率改尺寸时换图并清历史）。
 //   cur = 最近一帧写出的槽（0/1）；-1 = 还没写过。每次求值读 cur、写 1-cur，再翻转。
 struct dlss_hist {
     uint64_t network;
     uint32_t w, h;
+    uint32_t rw, rh;              // SGSR2 render 尺寸（0 = 未分配 SGSR2 内部图）
     uint32_t np_flags, src_fmt, dst_fmt;
     nvn_gpu_tex t[2];
     nvn_gpu_view v[2];
+    nvn_gpu_tex md_t, cl_t, scene_t;
+    nvn_gpu_view md_v, cl_v, scene_v;
     int cur;
     uint64_t uses;
 };
@@ -33,6 +44,12 @@ static void dlss_hist_release(struct dlss_hist *s) {
         if (s->v[i]) nvn_gpu_view_release(s->v[i]);
         if (s->t[i]) nvn_gpu_tex_release(s->t[i]);
     }
+    if (s->md_v) nvn_gpu_view_release(s->md_v);
+    if (s->md_t) nvn_gpu_tex_release(s->md_t);
+    if (s->cl_v) nvn_gpu_view_release(s->cl_v);
+    if (s->cl_t) nvn_gpu_tex_release(s->cl_t);
+    if (s->scene_v) nvn_gpu_view_release(s->scene_v);
+    if (s->scene_t) nvn_gpu_tex_release(s->scene_t);
     uint64_t u = s->uses;
     memset(s, 0, sizeof *s);
     s->cur = -1;
@@ -119,7 +136,7 @@ static void dlss_view_note(int k, const view_t *v, int has) {
     nvn_plat_log(NVN_PLAT_LOG_WARN, "dlss", b);
 }
 
-static struct dlss_hist *dlss_hist_get(uint64_t network, uint32_t w, uint32_t h, uint32_t np_flags, uint32_t src_fmt, uint32_t dst_fmt) {
+static struct dlss_hist *dlss_hist_get(uint64_t network, uint32_t w, uint32_t h, uint32_t rw, uint32_t rh, uint32_t np_flags, uint32_t src_fmt, uint32_t dst_fmt) {
     struct dlss_hist *s = NULL, *empty = NULL, *oldest = NULL;
     for (int i = 0; i < 4; i++) {
         struct dlss_hist *e = &g_dlss_hist[i];
@@ -128,9 +145,9 @@ static struct dlss_hist *dlss_hist_get(uint64_t network, uint32_t w, uint32_t h,
         if ((e->t[0] || e->cur >= 0) && (!oldest || e->uses < oldest->uses)) oldest = e;
     }
     if (!s) s = empty ? empty : (oldest ? oldest : &g_dlss_hist[0]);
-    if (s->t[0] && (s->network != network || s->w != w || s->h != h || s->np_flags != np_flags || s->src_fmt != src_fmt || s->dst_fmt != dst_fmt))
+    if (s->t[0] && (s->network != network || s->w != w || s->h != h || s->rw != rw || s->rh != rh || s->np_flags != np_flags || s->src_fmt != src_fmt || s->dst_fmt != dst_fmt))
         dlss_hist_release(s);
-    s->network = network; s->w = w; s->h = h; s->np_flags = np_flags; s->src_fmt = src_fmt; s->dst_fmt = dst_fmt;
+    s->network = network; s->w = w; s->h = h; s->rw = rw; s->rh = rh; s->np_flags = np_flags; s->src_fmt = src_fmt; s->dst_fmt = dst_fmt;
     if (!s->t[0]) {
         nvn_gpu_tex_desc d; memset(&d, 0, sizeof d);
         d.d.target = NVN_TEXTURE_TARGET_2D; d.d.format = NVN_FORMAT_RGBA16F; d.d.width = w; d.d.height = h;
@@ -151,6 +168,32 @@ static struct dlss_hist *dlss_hist_get(uint64_t network, uint32_t w, uint32_t h,
     s->uses++;
     return s;
 }
+
+#if S2A_DLSS_SGSR2
+// SGSR2 需要的 render 尺寸内部图（RGBA16F + R32UI）与 display 尺寸 scene_out；按需一次性建。
+static int dlss_hist_ensure_sgsr2(struct dlss_hist *s, uint32_t rw, uint32_t rh) {
+    if (s->md_t && s->cl_t && s->scene_t) return 1;
+    nvn_gpu_err e = {0};
+    nvn_gpu_tex_desc d; memset(&d, 0, sizeof d);
+    d.d.target = NVN_TEXTURE_TARGET_2D; d.d.depth = 1; d.d.levels = 1;
+    d.usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_STORAGE;
+    d.d.format = NVN_FORMAT_RGBA16F; d.d.width = rw; d.d.height = rh;
+    if (!nvn_gpu_ok(nvn_gpu_tex_create(&d, &s->md_t, &e)) || !nvn_gpu_ok(nvn_gpu_view_create(s->md_t, NULL, &s->md_v, &e))) goto fail;
+    d.d.format = NVN_FORMAT_R32UI;
+    if (!nvn_gpu_ok(nvn_gpu_tex_create(&d, &s->cl_t, &e)) || !nvn_gpu_ok(nvn_gpu_view_create(s->cl_t, NULL, &s->cl_v, &e))) goto fail;
+    d.d.format = NVN_FORMAT_RGBA16F; d.d.width = s->w; d.d.height = s->h;
+    if (!nvn_gpu_ok(nvn_gpu_tex_create(&d, &s->scene_t, &e)) || !nvn_gpu_ok(nvn_gpu_view_create(s->scene_t, NULL, &s->scene_v, &e))) goto fail;
+    return 1;
+fail:
+    if (s->scene_v) { nvn_gpu_view_release(s->scene_v); s->scene_v = NULL; }
+    if (s->scene_t) { nvn_gpu_tex_release(s->scene_t); s->scene_t = NULL; }
+    if (s->cl_v) { nvn_gpu_view_release(s->cl_v); s->cl_v = NULL; }
+    if (s->cl_t) { nvn_gpu_tex_release(s->cl_t); s->cl_t = NULL; }
+    if (s->md_v) { nvn_gpu_view_release(s->md_v); s->md_v = NULL; }
+    if (s->md_t) { nvn_gpu_tex_release(s->md_t); s->md_t = NULL; }
+    return 0;
+}
+#endif
 
 void rp_op_dlss(nvn_gpu_cmd c, const p_dlss *d, const void *rec) {
     struct rp_rec *const R = rp_rec_cur;
@@ -228,42 +271,88 @@ void rp_op_dlss(nvn_gpu_cmd c, const p_dlss *d, const void *rec) {
             }
         }
         if (dv && mv) {
-            struct dlss_hist *hs = dlss_hist_get(d->network, (uint32_t)dr[2], (uint32_t)dr[3],
-                                                 d->flags, (uint32_t)tc->d.format, (uint32_t)to->d.format);
-            if (hs) {
-                nvn_gpu_dlss_params dp; memset(&dp, 0, sizeof dp);
-                memcpy(dp.color_rect, sr, sizeof sr);
-                memcpy(dp.depth_rect, drect, sizeof drect);
-                memcpy(dp.motion_rect, mrect, sizeof mrect);
-                dp.dst_w = (uint32_t)dr[2]; dp.dst_h = (uint32_t)dr[3];
-                dp.in_w = d->in_w > 0 && (uint32_t)d->in_w <= (uint32_t)gtw ? (uint32_t)d->in_w : (uint32_t)gtw;
-                dp.in_h = d->in_h > 0 && (uint32_t)d->in_h <= (uint32_t)gth ? (uint32_t)d->in_h : (uint32_t)gth;
-                dp.jitter[0] = d->jitter[0]; dp.jitter[1] = d->jitter[1];   // 真机实测：内容按 +jitter 偏移，EASU 采样同向对齐
-                dp.mv_scale[0] = d->mv_scale[0]; dp.mv_scale[1] = d->mv_scale[1];   // 核内按真机实测方向 cur + mv 重投影
-                dp.pre_exposure = d->pre_exposure > 0.0f ? d->pre_exposure : 1.0f;
-                dp.flags = (d->reset || hs->cur < 0 ? 1u : 0u);
-                const int dst = hs->cur == 0 ? 1 : 0;
-                const int src = hs->cur >= 0 ? hs->cur : 1 - dst;
-                if (nvn_gpu_dlss_temporal(c, sv, dv, mv, hs->v[src], hs->v[dst], &dp)) {
+            const uint32_t rw = (uint32_t)sr[2], rh = (uint32_t)sr[3];
+            int via_sgsr2 = 0;
+#if S2A_DLSS_SGSR2
+            const int sgsr2_shape_ok = dlss_sgsr2_on() && nvn_gpu_dlss_sgsr2 && sr[0] == 0 && sr[1] == 0 && (uint32_t)sr[2] == iw && (uint32_t)sr[3] == ih &&
+                drect[0] == 0 && drect[1] == 0 && (uint32_t)drect[2] == diw && (uint32_t)drect[3] == dih &&
+                mrect[0] == 0 && mrect[1] == 0 && (uint32_t)mrect[2] == miw && (uint32_t)mrect[3] == mih &&
+                dr[0] == 0 && dr[1] == 0 && (uint32_t)dr[2] == ow_tex && (uint32_t)dr[3] == oh_tex;
+            struct dlss_hist *hs2 = sgsr2_shape_ok ? dlss_hist_get(d->network, (uint32_t)dr[2], (uint32_t)dr[3], rw, rh,
+                                                                   d->flags, (uint32_t)tc->d.format, (uint32_t)to->d.format) : NULL;
+            if (hs2 && dlss_hist_ensure_sgsr2(hs2, rw, rh)) {
+                nvn_gpu_sgsr2_params sp; memset(&sp, 0, sizeof sp);
+                sp.render_w = rw; sp.render_h = rh; sp.display_w = (uint32_t)dr[2]; sp.display_h = (uint32_t)dr[3];
+                sp.jitter[0] = d->jitter[0]; sp.jitter[1] = d->jitter[1];
+                sp.motion_to_ndc[0] = -2.0f * d->mv_scale[0] / (float)rw;
+                sp.motion_to_ndc[1] =  2.0f * d->mv_scale[1] / (float)rh;
+                sp.pre_exposure = d->pre_exposure > 0.0f ? d->pre_exposure : 1.0f;
+                sp.camera_fov_h = 1.0f; sp.min_lerp = 0.3f; sp.same_camera = 1;
+                const int reset = d->reset || hs2->cur < 0;
+                sp.reset = (uint32_t)(reset ? 1 : 0);
+                const int dst = hs2->cur == 0 ? 1 : 0;
+                const int src = hs2->cur >= 0 ? hs2->cur : 1 - dst;
+                if (nvn_gpu_dlss_sgsr2(c, sv, dv, mv, hs2->md_v, hs2->cl_v, hs2->v[src], hs2->v[dst], hs2->scene_v, &sp)) {
                     NVNcopyRegion a = {0, 0, 0, dr[2], dr[3], 1}, b = {dr[0], dr[1], 0, dr[2], dr[3], 1};
-                    nvn_gpu_blit(c, hs->v[dst], &a, ov, &b, 0);
-                    hs->cur = dst;
-                    done = 1; via_temporal = 1;
-                    if (!(g_dlss_said & (1u << 5))) {
-                        g_dlss_said |= 1u << 5;
-                        char b[260];
-                        snprintf(b, sizeof b, "DLSS 求值：时域超分 %dx%d → %dx%d（FSR1 EASU + 深度 / 运动向量历史重投影；jitter %.3f,%.3f mvscale %.1f,%.1f flags %#x，格式 %#x → %#x）",
-                                 sr[2], sr[3], dr[2], dr[3], d->jitter[0], d->jitter[1], d->mv_scale[0], d->mv_scale[1], d->flags,
-                                 (unsigned)tc->d.format, (unsigned)to->d.format);
+                    nvn_gpu_blit(c, hs2->scene_v, &a, ov, &b, 0);
+                    hs2->cur = dst;
+                    done = 1; via_temporal = 1; via_sgsr2 = 1;
+                    if (!(g_dlss_said & (1u << 7))) {
+                        g_dlss_said |= 1u << 7;
+                        char b[280];
+                        snprintf(b, sizeof b, "DLSS 求值：SGSR2 两遍时域放大 %dx%d → %dx%d（raw motion、反向深度、fov_h %.1f；jitter %.3f,%.3f mvscale %.1f,%.1f）",
+                                 rw, rh, (uint32_t)dr[2], (uint32_t)dr[3], sp.camera_fov_h, d->jitter[0], d->jitter[1], d->mv_scale[0], d->mv_scale[1]);
                         nvn_plat_log(NVN_PLAT_LOG_INFO, "dlss", b);
                     }
                 } else if (!(g_dlss_said & (1u << 6))) {
                     g_dlss_said |= 1u << 6;
-                    nvn_plat_log(NVN_PLAT_LOG_WARN, "dlss", "DLSS：时域超分核不可用（管线 / 描述符建不出或参数被拒），回落纯空间 EASU（会随抖动闪）");
+                    nvn_plat_log(NVN_PLAT_LOG_WARN, "dlss", "DLSS：SGSR2 核不可用，回落后续时域 / 空间路径");
                 }
-            } else if (!(g_dlss_said & (1u << 6))) {
+            } else if (nvn_gpu_dlss_sgsr2 && sgsr2_shape_ok && !hs2 && !(g_dlss_said & (1u << 6))) {
                 g_dlss_said |= 1u << 6;
-                nvn_plat_log(NVN_PLAT_LOG_RED, "dlss", "DLSS：历史纹理（RGBA16F 可采样 + 可存储）建不出，回落纯空间 EASU（会随抖动闪）");
+                nvn_plat_log(NVN_PLAT_LOG_RED, "dlss", "DLSS：SGSR2 内部图建不出，回落后续路径");
+            }
+#else
+            (void)rw; (void)rh;
+#endif
+            if (!via_sgsr2) {
+                struct dlss_hist *hs = dlss_hist_get(d->network, (uint32_t)dr[2], (uint32_t)dr[3], 0, 0,
+                                                     d->flags, (uint32_t)tc->d.format, (uint32_t)to->d.format);
+                if (hs) {
+                    nvn_gpu_dlss_params dp; memset(&dp, 0, sizeof dp);
+                    memcpy(dp.color_rect, sr, sizeof sr);
+                    memcpy(dp.depth_rect, drect, sizeof drect);
+                    memcpy(dp.motion_rect, mrect, sizeof mrect);
+                    dp.dst_w = (uint32_t)dr[2]; dp.dst_h = (uint32_t)dr[3];
+                    dp.in_w = d->in_w > 0 && (uint32_t)d->in_w <= (uint32_t)gtw ? (uint32_t)d->in_w : (uint32_t)gtw;
+                    dp.in_h = d->in_h > 0 && (uint32_t)d->in_h <= (uint32_t)gth ? (uint32_t)d->in_h : (uint32_t)gth;
+                    dp.jitter[0] = d->jitter[0]; dp.jitter[1] = d->jitter[1];   // 真机实测：内容按 +jitter 偏移，EASU 采样同向对齐
+                    dp.mv_scale[0] = d->mv_scale[0]; dp.mv_scale[1] = d->mv_scale[1];   // 核内按真机实测方向 cur + mv 重投影
+                    dp.pre_exposure = d->pre_exposure > 0.0f ? d->pre_exposure : 1.0f;
+                    dp.flags = (d->reset || hs->cur < 0 ? 1u : 0u);
+                    const int dst = hs->cur == 0 ? 1 : 0;
+                    const int src = hs->cur >= 0 ? hs->cur : 1 - dst;
+                    if (nvn_gpu_dlss_temporal(c, sv, dv, mv, hs->v[src], hs->v[dst], &dp)) {
+                        NVNcopyRegion a = {0, 0, 0, dr[2], dr[3], 1}, b = {dr[0], dr[1], 0, dr[2], dr[3], 1};
+                        nvn_gpu_blit(c, hs->v[dst], &a, ov, &b, 0);
+                        hs->cur = dst;
+                        done = 1; via_temporal = 1;
+                        if (!(g_dlss_said & (1u << 5))) {
+                            g_dlss_said |= 1u << 5;
+                            char b[260];
+                            snprintf(b, sizeof b, "DLSS 求值：时域超分 %dx%d → %dx%d（FSR1 EASU + 深度 / 运动向量历史重投影；jitter %.3f,%.3f mvscale %.1f,%.1f flags %#x，格式 %#x → %#x）",
+                                     sr[2], sr[3], dr[2], dr[3], d->jitter[0], d->jitter[1], d->mv_scale[0], d->mv_scale[1], d->flags,
+                                     (unsigned)tc->d.format, (unsigned)to->d.format);
+                            nvn_plat_log(NVN_PLAT_LOG_INFO, "dlss", b);
+                        }
+                    } else if (!(g_dlss_said & (1u << 6))) {
+                        g_dlss_said |= 1u << 6;
+                        nvn_plat_log(NVN_PLAT_LOG_WARN, "dlss", "DLSS：时域超分核不可用（管线 / 描述符建不出或参数被拒），回落纯空间 EASU（会随抖动闪）");
+                    }
+                } else if (!(g_dlss_said & (1u << 6))) {
+                    g_dlss_said |= 1u << 6;
+                    nvn_plat_log(NVN_PLAT_LOG_RED, "dlss", "DLSS：历史纹理（RGBA16F 可采样 + 可存储）建不出，回落纯空间 EASU（会随抖动闪）");
+                }
             }
         } else if (!(g_dlss_said & (1u << 6))) {
             g_dlss_said |= 1u << 6;

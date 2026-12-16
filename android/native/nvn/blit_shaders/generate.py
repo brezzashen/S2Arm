@@ -104,3 +104,14 @@ dlss = ['// SPDX-License-Identifier: Apache-2.0',
 with tempfile.TemporaryDirectory(prefix='s2a-dlss-shaders-') as directory:
     emit(directory, 'dlss_temporal.comp', 'cs', dlss, 'k_dlss_temporal_')
 (here.parent/'nvn_vk_dlss_spv.h').write_text('\n'.join(dlss)+'\n')
+
+# Snapdragon GSR 2 2-pass compute（实验分支验证）：BSD-3-Clause；Vulkan 绑定 / 推常量 / raw motion / 反向深度适配版。
+sgsr2 = ['// SPDX-License-Identifier: BSD-3-Clause',
+         '// Copyright (c) 2024, Qualcomm Innovation Center, Inc. All rights reserved.',
+         '// Generated from blit_shaders/sgsr2_convert.comp and sgsr2_upscale.comp by blit_shaders/generate.py.',
+         '// Regenerate: python3 android/native/nvn/blit_shaders/generate.py --glslc "$GLSLC"',
+         '#pragma once']
+with tempfile.TemporaryDirectory(prefix='s2a-sgsr2-shaders-') as directory:
+    emit(directory, 'sgsr2_convert.comp', 'convert_cs', sgsr2, 'k_sgsr2_')
+    emit(directory, 'sgsr2_upscale.comp', 'upscale_cs', sgsr2, 'k_sgsr2_')
+(here.parent/'nvn_vk_sgsr2_spv.h').write_text('\n'.join(sgsr2)+'\n')

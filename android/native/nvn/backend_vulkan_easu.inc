@@ -116,6 +116,7 @@ static void easu_fb_clear_locked(void) {
 
 static void tensor_close_locked(void);
 static void dlss_close_locked(void);
+static void sgsr2_close_locked(void);
 static void easu_close(void) {
     pthread_mutex_lock(&g_easu_mu);
     easu_fb_clear_locked();
@@ -135,6 +136,7 @@ static void easu_close(void) {
     memset(&g_easu, 0, sizeof g_easu);
     tensor_close_locked();   // 张量核顶替的两个计算核（本文件末尾）
     dlss_close_locked();     // DLSS 时域超分核
+    sgsr2_close_locked();    // Snapdragon GSR 2 两遍 compute（实验）
     pthread_mutex_unlock(&g_easu_mu);
 }
 
@@ -809,6 +811,243 @@ int nvn_gpu_dlss_temporal(nvn_gpu_cmd ch, nvn_gpu_view color, nvn_gpu_view depth
     vkCmdDispatch(c->cb, (pp->dst_w + 7) / 8, (pp->dst_h + 7) / 8, 1);
     full_barrier(c);
     for (int i = 0; i < 5; i++) cmd_ref(c, sv[i], REF_VIEW);
+    es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); cmd_desc_invalidate(c, 3); c->desc_point = 0;
+    return 1;
+}
+
+
+// ---------- Snapdragon GSR 2 两遍 compute（实验分支；nvn_backend.h nvn_gpu_dlss_sgsr2）----------
+// 源：sgsr2_convert.comp / sgsr2_upscale.comp（BSD-3-Clause，Qualcomm；已改 Vulkan 绑定、推常量、raw motion、反向深度）。
+// 打包校验用的标记：libs2arm_android.so 里带上这串字符串就要求 APK 带 assets/licenses/sgsr2-LICENSE.txt。
+__attribute__((used, retain)) static const char k_sgsr2_license_marker[] = "S2ARM_SGSR2_qualcomm_bsd3";
+// 两遍共用一套描述符布局：0..2 组合采样，3..4 存储图；推常量 72 字节（同一份参数给 convert / upscale）。
+#include "nvn_vk_sgsr2_spv.h"
+static struct {
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout layout;
+    VkShaderModule mod_c, mod_u;
+    VkPipeline pipe_c, pipe_u;
+    int failed;
+} g_sgsr2_pipe;
+// SGSR2 两遍 compute 的 GPU 时间（诊断，与 EASU 上屏 pass 同口径）：一对时间戳包住 convert + upscale，隔帧非阻塞回读。
+static struct {
+    VkQueryPool pool;
+    double period_ns;
+    int inited;
+    uint32_t slot;
+    uint64_t sum_ns, n;
+} g_sgsr2_q;
+static void sgsr2_q_init_locked(void) {
+    if (g_sgsr2_q.inited) return;
+    g_sgsr2_q.inited = 1;
+    VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(g.phys, &pp);
+    uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(g.phys, &nq, NULL);
+    if (!nq) return;
+    VkQueueFamilyProperties *qf = calloc(nq, sizeof *qf);
+    if (!qf) return;
+    vkGetPhysicalDeviceQueueFamilyProperties(g.phys, &nq, qf);
+    uint32_t bits = 0;
+    for (uint32_t i = 0; i < nq; i++) if (qf[i].timestampValidBits > bits) bits = qf[i].timestampValidBits;
+    free(qf);
+    if (!bits || pp.limits.timestampPeriod <= 0.0f) return;
+    VkQueryPoolCreateInfo ci; memset(&ci, 0, sizeof ci);
+    ci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    ci.queryCount = EASU_QSLOTS * 2u;
+    if (vkCreateQueryPool(g.d, &ci, NULL, &g_sgsr2_q.pool) != VK_SUCCESS) { g_sgsr2_q.pool = VK_NULL_HANDLE; return; }
+    g_sgsr2_q.period_ns = (double)pp.limits.timestampPeriod;
+}
+static void sgsr2_fail_locked(const char *why) {
+    if (!g_sgsr2_pipe.failed) nvn_plat_log(NVN_PLAT_LOG_RED, "sgsr2", why);
+    g_sgsr2_pipe.failed = 1;
+}
+static void sgsr2_close_locked(void) {
+    if (g_sgsr2_q.pool) vkDestroyQueryPool(g.d, g_sgsr2_q.pool, NULL);
+    memset(&g_sgsr2_q, 0, sizeof g_sgsr2_q);
+    if (g_sgsr2_pipe.pipe_c) vkDestroyPipeline(g.d, g_sgsr2_pipe.pipe_c, NULL);
+    if (g_sgsr2_pipe.pipe_u) vkDestroyPipeline(g.d, g_sgsr2_pipe.pipe_u, NULL);
+    if (g_sgsr2_pipe.layout) vkDestroyPipelineLayout(g.d, g_sgsr2_pipe.layout, NULL);
+    if (g_sgsr2_pipe.mod_c) vkDestroyShaderModule(g.d, g_sgsr2_pipe.mod_c, NULL);
+    if (g_sgsr2_pipe.mod_u) vkDestroyShaderModule(g.d, g_sgsr2_pipe.mod_u, NULL);
+    if (g_sgsr2_pipe.dsl) vkDestroyDescriptorSetLayout(g.d, g_sgsr2_pipe.dsl, NULL);
+    memset(&g_sgsr2_pipe, 0, sizeof g_sgsr2_pipe);
+}
+typedef struct {
+    uint32_t render_w, render_h, display_w, display_h;
+    float render_rcp[2], display_rcp[2];
+    float jitter[2], motion_to_ndc[2];
+    float pre_exposure, camera_fov_h, min_lerp;
+    uint32_t same_camera, reset, _pad;
+} sgsr2_push;
+_Static_assert(sizeof(sgsr2_push) == 72, "push constant layout must match sgsr2 shaders");
+static int sgsr2_pipe_locked(void) {
+    if (g_sgsr2_pipe.failed) return 0;
+    if (g_sgsr2_pipe.pipe_c && g_sgsr2_pipe.pipe_u) return 1;
+    if (!g_sgsr2_pipe.dsl) {
+        VkDescriptorSetLayoutBinding b[5]; memset(b, 0, sizeof b);
+        for (int i = 0; i < 5; i++) {
+            b[i].binding = (uint32_t)i; b[i].descriptorCount = 1; b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            b[i].descriptorType = i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        }
+        VkDescriptorSetLayoutCreateInfo ci; memset(&ci, 0, sizeof ci);
+        ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO; ci.bindingCount = 5; ci.pBindings = b;
+        if (vkCreateDescriptorSetLayout(g.d, &ci, NULL, &g_sgsr2_pipe.dsl) != VK_SUCCESS) { g_sgsr2_pipe.dsl = VK_NULL_HANDLE; sgsr2_fail_locked("SGSR2：描述符组布局建不出"); return 0; }
+    }
+    if (!g_sgsr2_pipe.layout) {
+        VkPushConstantRange push = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sgsr2_push)};
+        VkPipelineLayoutCreateInfo ci; memset(&ci, 0, sizeof ci);
+        ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO; ci.setLayoutCount = 1; ci.pSetLayouts = &g_sgsr2_pipe.dsl;
+        ci.pushConstantRangeCount = 1; ci.pPushConstantRanges = &push;
+        if (vkCreatePipelineLayout(g.d, &ci, NULL, &g_sgsr2_pipe.layout) != VK_SUCCESS) { g_sgsr2_pipe.layout = VK_NULL_HANDLE; sgsr2_fail_locked("SGSR2：管线布局建不出"); return 0; }
+    }
+    if (!g_sgsr2_pipe.mod_c && !easu_module(k_sgsr2_convert_cs, sizeof k_sgsr2_convert_cs, &g_sgsr2_pipe.mod_c)) { g_sgsr2_pipe.mod_c = VK_NULL_HANDLE; sgsr2_fail_locked("SGSR2：convert 着色器模块建不出"); return 0; }
+    if (!g_sgsr2_pipe.mod_u && !easu_module(k_sgsr2_upscale_cs, sizeof k_sgsr2_upscale_cs, &g_sgsr2_pipe.mod_u)) { g_sgsr2_pipe.mod_u = VK_NULL_HANDLE; sgsr2_fail_locked("SGSR2：upscale 着色器模块建不出"); return 0; }
+    if (!g_sgsr2_pipe.pipe_c) {
+        VkComputePipelineCreateInfo ci; memset(&ci, 0, sizeof ci);
+        ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = g_sgsr2_pipe.mod_c; ci.stage.pName = "main"; ci.layout = g_sgsr2_pipe.layout;
+        if (vkCreateComputePipelines(g.d, g_plc, 1, &ci, NULL, &g_sgsr2_pipe.pipe_c) != VK_SUCCESS) { g_sgsr2_pipe.pipe_c = VK_NULL_HANDLE; sgsr2_fail_locked("SGSR2：convert 计算管线建不出"); return 0; }
+        plc_created();
+    }
+    if (!g_sgsr2_pipe.pipe_u) {
+        VkComputePipelineCreateInfo ci; memset(&ci, 0, sizeof ci);
+        ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = g_sgsr2_pipe.mod_u; ci.stage.pName = "main"; ci.layout = g_sgsr2_pipe.layout;
+        if (vkCreateComputePipelines(g.d, g_plc, 1, &ci, NULL, &g_sgsr2_pipe.pipe_u) != VK_SUCCESS) { g_sgsr2_pipe.pipe_u = VK_NULL_HANDLE; sgsr2_fail_locked("SGSR2：upscale 计算管线建不出"); return 0; }
+        plc_created();
+    }
+    return 1;
+}
+
+int nvn_gpu_dlss_sgsr2(nvn_gpu_cmd ch, nvn_gpu_view color, nvn_gpu_view depth, nvn_gpu_view motion,
+                       nvn_gpu_view motion_depth, nvn_gpu_view color_luma,
+                       nvn_gpu_view prev_hist, nvn_gpu_view hist_out, nvn_gpu_view scene_out,
+                       const nvn_gpu_sgsr2_params *pp) {
+    struct nvn_gpu_cmd_s *c = ch;
+    if (!c || !rc_is(c->sticky, NVN_GPU_OK) || !pp) return 0;
+    if (c->in_pass) { set_sticky(c, NVN_GPU_E_ORDER, "SGSR2 在通道内"); return 0; }
+    struct nvn_gpu_view_s *vin[3] = {color, depth, motion};
+    struct nvn_gpu_view_s *vsamp[2] = {prev_hist, motion_depth};
+    struct nvn_gpu_view_s *vst[3] = {motion_depth, color_luma, hist_out};
+    struct nvn_gpu_view_s *all[8] = {color, depth, motion, motion_depth, color_luma, prev_hist, hist_out, scene_out};
+    for (int i = 0; i < 3; i++) {
+        if (!vin[i] || !vin[i]->tex || vin[i]->type != VK_IMAGE_VIEW_TYPE_2D || vin[i]->tex->samples != 1 || !(vin[i]->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+            set_sticky(c, NVN_GPU_E_ARG, "SGSR2：输入 %d 不是可采样二维视图", i); return 0;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        if (!vsamp[i] || !vsamp[i]->tex || vsamp[i]->type != VK_IMAGE_VIEW_TYPE_2D || vsamp[i]->tex->samples != 1 || !(vsamp[i]->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+            set_sticky(c, NVN_GPU_E_ARG, "SGSR2：内部采样图 %d 不可采样", i); return 0;
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        struct nvn_gpu_view_s *v = vst[i];
+        if (!v || !v->tex || v->type != VK_IMAGE_VIEW_TYPE_2D || v->levels != 1 || !(v->usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+            set_sticky(c, NVN_GPU_E_ARG, "SGSR2：内部存储图 %d 不可存储", i); return 0;
+        }
+    }
+    struct nvn_gpu_view_s *outs[2] = {hist_out, scene_out};
+    if (!outs[0] || !outs[1] || outs[0]->format != VK_FORMAT_R16G16B16A16_SFLOAT || outs[1]->format != VK_FORMAT_R16G16B16A16_SFLOAT ||
+        motion_depth->format != VK_FORMAT_R16G16B16A16_SFLOAT || prev_hist->format != VK_FORMAT_R16G16B16A16_SFLOAT ||
+        color_luma->format != VK_FORMAT_R32_UINT) {
+        set_sticky(c, NVN_GPU_E_ARG, "SGSR2：内部图格式不匹配（需 RGBA16F + R32UI）"); return 0;
+    }
+    if (!pp->render_w || !pp->render_h || !pp->display_w || !pp->display_h) { set_sticky(c, NVN_GPU_E_ARG, "SGSR2：尺寸为 0"); return 0; }
+    for (int i = 0; i < 3; i++) {
+        struct nvn_gpu_tex_s *t = all[i]->tex;
+        if ((t->w >> all[i]->base_level) < pp->render_w || (t->h >> all[i]->base_level) < pp->render_h) { set_sticky(c, NVN_GPU_E_ARG, "SGSR2：输入图小于 render 尺寸"); return 0; }
+    }
+    for (int i = 3; i < 8; i++) {
+        struct nvn_gpu_tex_s *t = all[i]->tex;
+        const int is_render = (i == 3 || i == 4);   // motion_depth / color_luma
+        uint32_t needw = is_render ? pp->render_w : pp->display_w;
+        uint32_t needh = is_render ? pp->render_h : pp->display_h;
+        if ((t->w >> all[i]->base_level) < needw || (t->h >> all[i]->base_level) < needh) { set_sticky(c, NVN_GPU_E_ARG, "SGSR2：内部图 %d 尺寸不够", i); return 0; }
+    }
+
+    pthread_mutex_lock(&g_easu_mu);
+    const int ready = sgsr2_pipe_locked();
+    if (ready) sgsr2_q_init_locked();
+    VkPipeline pc = g_sgsr2_pipe.pipe_c, pu = g_sgsr2_pipe.pipe_u;
+    VkPipelineLayout layout = g_sgsr2_pipe.layout;
+    VkSampler near_s = ready ? present_sampler_locked(VK_FILTER_NEAREST) : VK_NULL_HANDLE;
+    VkSampler lin_s = ready ? present_sampler_locked(VK_FILTER_LINEAR) : VK_NULL_HANDLE;
+    VkQueryPool qp = g_sgsr2_q.pool;
+    const uint32_t qs = g_sgsr2_q.slot % EASU_QSLOTS;
+    pthread_mutex_unlock(&g_easu_mu);
+    if (!ready || !near_s || !lin_s || !pc || !pu) return 0;
+    if (qp && g_sgsr2_q.slot > 0) {
+        const uint32_t prev = (g_sgsr2_q.slot + EASU_QSLOTS - 1u) % EASU_QSLOTS;
+        uint64_t r[2] = {0, 0};
+        if (vkGetQueryPoolResults(g.d, qp, prev * 2u, 2, sizeof r, r, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && r[1] > r[0]) {
+            g_sgsr2_q.sum_ns += (uint64_t)((double)(r[1] - r[0]) * g_sgsr2_q.period_ns);
+            if (++g_sgsr2_q.n >= 300) {
+                char b[260];
+                snprintf(b, sizeof b, "SGSR2 两遍 compute GPU 时间（近 %llu 帧平均，%ux%u → %ux%u）：%.3f 毫秒（只含 convert + upscale，不含上屏 blit / 取图等待）",
+                         (unsigned long long)g_sgsr2_q.n, pp->render_w, pp->render_h, pp->display_w, pp->display_h,
+                         (double)g_sgsr2_q.sum_ns / (double)g_sgsr2_q.n / 1e6);
+                nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);
+                g_sgsr2_q.sum_ns = 0; g_sgsr2_q.n = 0;
+            }
+        }
+    }
+    VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    if (!alloc_sets(c, &g_sgsr2_pipe.dsl, 1, &sets[0], NULL, 0, 0) ||
+        !alloc_sets(c, &g_sgsr2_pipe.dsl, 1, &sets[1], NULL, 0, 0)) { set_sticky(c, NVN_GPU_E_OOM, "SGSR2：描述符组分配失败"); return 0; }
+    // convert set: 0 InputColor, 1 InputDepth, 2 InputVelocity, 3 MotionDepthClipAlphaBuffer, 4 YCoCgColor
+    // upscale set: 0 PrevHistoryOutput, 1 MotionDepthClipAlphaBuffer, 2 YCoCgColor, 3 HistoryOutput, 4 SceneColorOutput
+    struct { struct nvn_gpu_view_s *v; int is_storage; VkSampler s; } dsc[2][5] = {
+        {{color,0,near_s},{depth,0,near_s},{motion,0,near_s},{motion_depth,1,NULL},{color_luma,1,NULL}},
+        {{prev_hist,0,lin_s},{motion_depth,0,lin_s},{color_luma,0,near_s},{hist_out,1,NULL},{scene_out,1,NULL}},
+    };
+    for (int p = 0; p < 2; p++) {
+        VkDescriptorImageInfo ii[5]; memset(ii, 0, sizeof ii);
+        VkWriteDescriptorSet wr[5]; memset(wr, 0, sizeof wr);
+        for (int i = 0; i < 5; i++) {
+            ii[i].sampler = dsc[p][i].s; ii[i].imageView = dsc[p][i].v->view;
+            ii[i].imageLayout = dsc[p][i].is_storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            if (!dsc[p][i].is_storage) ii[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;   // 本后端统一 GENERAL
+            wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[i].dstSet = sets[p]; wr[i].dstBinding = (uint32_t)i; wr[i].descriptorCount = 1; wr[i].pImageInfo = &ii[i];
+            wr[i].descriptorType = dsc[p][i].is_storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        }
+        vkUpdateDescriptorSets(g.d, 5, wr, 0, NULL);
+    }
+
+    sgsr2_push p; memset(&p, 0, sizeof p);
+    p.render_w = pp->render_w; p.render_h = pp->render_h; p.display_w = pp->display_w; p.display_h = pp->display_h;
+    p.render_rcp[0] = 1.0f / (float)pp->render_w; p.render_rcp[1] = 1.0f / (float)pp->render_h;
+    p.display_rcp[0] = 1.0f / (float)pp->display_w; p.display_rcp[1] = 1.0f / (float)pp->display_h;
+    p.jitter[0] = pp->jitter[0]; p.jitter[1] = pp->jitter[1];
+    p.motion_to_ndc[0] = pp->motion_to_ndc[0]; p.motion_to_ndc[1] = pp->motion_to_ndc[1];
+    p.pre_exposure = pp->pre_exposure > 0.0f ? pp->pre_exposure : 1.0f;
+    p.camera_fov_h = pp->camera_fov_h > 0.0f ? pp->camera_fov_h : 1.0f;
+    p.min_lerp = pp->min_lerp; p.same_camera = pp->same_camera ? 1u : 0u; p.reset = pp->reset ? 1u : 0u;
+    if (c->wb_active) xfer_batch_flush(c);
+    if (c->tb_active) tex_batch_flush(c);
+    full_barrier(c);
+    for (int i = 0; i < 8; i++) image_barrier(c, all[i]->tex, VK_IMAGE_LAYOUT_GENERAL);
+    if (qp) {
+        vkCmdResetQueryPool(c->cb, qp, qs * 2u, 2);
+        vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, qs * 2u);
+    }
+    vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pc);
+    vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &sets[0], 0, NULL);
+    vkCmdPushConstants(c->cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
+    vkCmdDispatch(c->cb, (pp->render_w + 7) / 8, (pp->render_h + 7) / 8, 1);
+    full_barrier(c);
+    vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pu);
+    vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &sets[1], 0, NULL);
+    vkCmdPushConstants(c->cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
+    vkCmdDispatch(c->cb, (pp->display_w + 7) / 8, (pp->display_h + 7) / 8, 1);
+    full_barrier(c);
+    if (qp) {
+        vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, qs * 2u + 1u);
+        g_sgsr2_q.slot++;
+    }
+    for (int i = 0; i < 8; i++) cmd_ref(c, all[i], REF_VIEW);
     es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); cmd_desc_invalidate(c, 3); c->desc_point = 0;
     return 1;
 }
