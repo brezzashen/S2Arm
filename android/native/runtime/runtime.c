@@ -37,6 +37,7 @@ void s2a_term_install(void);
 void s2a_det_init(void);
 void load_modules(const char *, const char **, int);
 void load_modules_from_source(const struct s2a_loader_source *, const char **, int);
+int s2a_loader_source_guest_gl(const struct s2a_loader_source *, const char *const *, int, char *, size_t) __attribute__((weak));
 void s2a_caps_apply(const char *);   // runtime/src/caps.c
 void s2a_game_defaults_apply(const char *, const char *);   // runtime/src/gdefaults.c：逐款测过的缺省（11-27）
 const char *s2a_module_dir(void);   // runtime/src/loader.c
@@ -207,8 +208,28 @@ static int run_common(const struct s2a_android_runtime_request *r,
         struct s2a_direct_selection selection;
         // selection 的原因里会带 identity 错误的双方 closure（见 profile_compose.c），160 字节不够。
         char why[560] = "";
-        int32_t selected = s2a_direct_select(descriptor, mode_preference, r->services.session_id,
-            r->services.state_dir, s2a_direct_provider_default(), &selection, why, sizeof why);
+        int32_t selected;
+        // Android 直连只有 NVN / Vulkan 前端，没有 OpenGL 前端：OpenGL 款（读面按 gfx_api.py 同一判法认）自动改走通用
+        //   GPU 路径（客体自带 GL 驱动 + NVN 驱动经系统服务进托管 Vulkan 后端），不再选直连后黑屏。读面不可用 / 读不出
+        //   照原路径，不猜。
+        char gl_why[192] = "";
+        int guest_gl = r->module_source && s2a_loader_source_guest_gl
+            ? s2a_loader_source_guest_gl(r->module_source, r->module_names, (int)r->module_count, gl_why, sizeof gl_why)
+            : 0;
+        if (guest_gl && mode_preference != S2A_DIRECT_MODE_GENERIC) {
+            memset(&selection, 0, sizeof selection);
+            selection.decision = S2A_DIRECT_DECISION_GENERIC;
+            selection.mode = 0;
+            selection.session = r->services.session_id;
+            snprintf(selection.reason, sizeof selection.reason,
+                     "OpenGL guest on Android: no direct GL frontend, automatic generic GPU path");
+            selected = S2A_DIRECT_RES_OK;
+            fprintf(stderr, "[s2a] graphics selection: OpenGL guest auto-switch to generic GPU (%s)\n",
+                    gl_why[0] ? gl_why : "detected");
+        } else {
+            selected = s2a_direct_select(descriptor, mode_preference, r->services.session_id,
+                r->services.state_dir, s2a_direct_provider_default(), &selection, why, sizeof why);
+        }
         if (selected < 0) return failed(S2A_RUNTIME_DIRECT, selected,
             why[0] ? why : "direct admission failed before relocation");
         if (s2a_direct_selection_publish(&selection)) return failed(S2A_RUNTIME_DIRECT, -9,
