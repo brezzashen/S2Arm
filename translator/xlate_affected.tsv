@@ -35521,3 +35521,4 @@ step	57ed7f89847eff3a	a5aef9e992bc0fa3	1	兼容层注释去游戏名缩写（Ast
 step	a5aef9e992bc0fa3	c31331486cd9c117	1	整池贴图按读回收合入 main：接上 #3277 TopologyPointer 那一步（两边各自已登记，合并后的树）。苹果侧 1 款 85 键新旧各翻一遍，变化 0 键（同树自检 0）。
 step	c31331486cd9c117	5ce28e88ab66ebe3	1	顶点属性整数输入推断补带类型声明的原样拷贝（只认 float _N = _M;，按位型不变），打包顶点属性不再误判为 float（#3290）。苹果侧 1 款 5798 键新旧各翻一遍，变了 1 键
 key	5ce28e88ab66ebe3	b9e074d49be840fd
+step	5ce28e88ab66ebe3	e4c2ffacca1adf51	0	Maxwell / Ampere 64 位原子 RED / ATOM / ATOMG / ATOMS 的 U64/S64 归约：Add 两字带进位、And / Or / Xor 两字分别做（#2750）；Min / Max / Exch 仍保留原日志。本轮未扫描游戏着色器库，不登记受影响键
