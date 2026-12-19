@@ -11936,6 +11936,17 @@ static uint64_t samp_border_rid(int sid, int white) {
         id<MTLSamplerState> s = [g_dev newSamplerStateWithDescriptor:d]; if (!s) return 0; *v = (void *)CFBridgingRetain(s); g_sbrid[2 * sid + white] = s.gpuResourceID._impl; samp_note(&g_sreg[sid], 2 + white); }
     return g_sbrid[2 * sid + white];
 }
+static int g_s2a_aniso = -1;
+static void s2a_aniso_reset_for_test(void) { g_s2a_aniso = -1; }
+static int s2a_aniso_override(void) {
+    if (g_s2a_aniso < 0) {
+        const char *e = getenv("S2A_ANISO");
+        int v = e && *e ? atoi(e) : 0;
+        g_s2a_aniso = v >= 2 ? (v > 16 ? 16 : v) : 0;
+        if (g_s2a_aniso) MLOG("sampler anisotropy override: S2A_ANISO=%d (linear mipmapped non-compare/non-reduction samplers upgraded to %dx + trilinear)", g_s2a_aniso, g_s2a_aniso);
+    }
+    return g_s2a_aniso;
+}
 static MTLSamplerDescriptor *samp_desc(samp_par p) {
     // DM_NVN_SAMP_LOD0=1 (diagnostic): every sampler's minimum LOD and bias at 0, to tell a too-high LOD from the sampler state from one the shader computes
     static int lod0 = -1; if (lod0 < 0) lod0 = getenv("DM_NVN_SAMP_LOD0") != NULL;
@@ -11947,6 +11958,11 @@ static MTLSamplerDescriptor *samp_desc(samp_par p) {
     d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
     d.lodMinClamp = p.lod_min < 0 ? 0 : p.lod_min; d.lodMaxClamp = p.lod_max;
     d.maxAnisotropy = p.aniso < 1 ? 1 : p.aniso > 16 ? 16 : (NSUInteger)p.aniso;
+    int aniso_ovr = s2a_aniso_override();
+    if (aniso_ovr && !p.cmp_mode && !p.reduction && p.magf && (p.minf == 3 || p.minf == 5)) {
+        if ((NSUInteger)aniso_ovr > d.maxAnisotropy) d.maxAnisotropy = (NSUInteger)aniso_ovr;
+        d.mipFilter = MTLSamplerMipFilterLinear;
+    }
     if (p.cmp_mode) d.compareFunction = (MTLCompareFunction)(p.cmp_func - 1);
     // Reduction (NVN 1 min / 2 max): the minimum or maximum of the texels a filtered sample covers, per channel (Metal 26). Pokémon Legends: Z-A builds its depth pyramid with a min sampler
     // (151607c7a92386cc reads the level above at an explicit LOD) and tests occlusion boxes against it; averaged, the pyramid is nearer than the scene at depth edges.

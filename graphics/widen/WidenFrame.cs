@@ -885,10 +885,10 @@ namespace S2Arm.Gfx.Widen
         /// <param name="fragY">本次绘制的程序读片元坐标（y 已去缩放、包装层按目标放宽比写 render_scale[0]）：放宽目标上按 ScaleK / Hor 画时它看到的是客体 x 坐标，
         /// 读到的屏幕尺寸常量要是原值（10-22 巫师3：屏幕尺寸 1280 → 1564 再叠上片元坐标 ÷ k，屏幕空间算法取图只覆盖 0..0.82 → 整幅放大 + 重影）；
         /// 计算着色器、不读片元坐标的程序看到的是真实宽像素，照用改写值</param>
-        public ViewportMode OnDraw(ReadOnlySpan<CbufRead> reads, IBufferPatcher patcher, out DrawClass cls, bool page, bool fragY)
+        public ViewportMode OnDraw(ReadOnlySpan<CbufRead> reads, IBufferPatcher patcher, out DrawClass cls, bool page, bool fragY, bool colorOut = true)
         {
             _guestX = fragY;
-            ViewportMode m = OnDrawCore(reads, patcher, out cls, page);
+            ViewportMode m = OnDrawCore(reads, patcher, out cls, page, colorOut);
             if (m is ViewportMode.ScaleK or ViewportMode.Hor or ViewportMode.CenterNative)   // 放宽目标（没放宽 / 原比例页已在 OnDrawCore 整个写回原值）
             {
                 bool gx = fragY && !_rtNative && m != ViewportMode.CenterNative;
@@ -921,9 +921,9 @@ namespace S2Arm.Gfx.Widen
             if (SamplesPageSource()) _pageSources.Add(_rt0); else _pageSources.Remove(_rt0);
         }
 
-        ViewportMode OnDrawCore(ReadOnlySpan<CbufRead> reads, IBufferPatcher patcher, out DrawClass cls, bool page)
+        ViewportMode OnDrawCore(ReadOnlySpan<CbufRead> reads, IBufferPatcher patcher, out DrawClass cls, bool page, bool colorOut)
         {
-            ViewportMode m = OnDrawMode(reads, patcher, out cls, page);
+            ViewportMode m = OnDrawMode(reads, patcher, out cls, page, colorOut);
             if (GameWide && _rtNative && !_subVp && _rt0 != 0) _gwLastMode[_rt0] = m;   // 铺满区域的绘制：记下界面层当前方式（子视口跟它走）
             // 页来源传播（按内容记、不按帧号）：ScaleK（全屏合成）采样了页来源 → 标当前目标为页来源；Hor（新 3D 场景）→ 清标记；其余（Page / CenterNative / Keep）不变
             if (_rt0 != 0)
@@ -934,7 +934,7 @@ namespace S2Arm.Gfx.Widen
             return m;
         }
         readonly Dictionary<uint, ViewportMode> _gwLastMode = new();
-        ViewportMode OnDrawMode(ReadOnlySpan<CbufRead> reads, IBufferPatcher patcher, out DrawClass cls, bool page)
+        ViewportMode OnDrawMode(ReadOnlySpan<CbufRead> reads, IBufferPatcher patcher, out DrawClass cls, bool page, bool colorOut)
         {
             Draws++; DrawReadCam = false;
             Check?.Draw(reads);
@@ -964,10 +964,11 @@ namespace S2Arm.Gfx.Widen
             DrawReadCam = cov;
             if (_rt0 != 0 && (_rt0 == _out || _dbl && _outs.Contains(_rt0)))
             {
-                if (_outFresh.Remove(_rt0)) { cls = DrawClass.FirstToOut; return ViewportMode.ScaleK; }
+                if (colorOut && _outFresh.Remove(_rt0)) { cls = DrawClass.FirstToOut; return ViewportMode.ScaleK; }
                 // 采样了放宽一族贴图的（读的是场景画面本身）= 第一次合成之后的又一道全屏后处理（调色 / 抗锯齿 / 合成），不是界面层（界面层采样界面图集）：按 k 铺满。
                 //   10-25 数码宝贝 GL 第三层：第二道全屏合成被判成界面层原宽居中，中间一块 16:9、两侧拼着下面那层，竖接缝
-                if (!cov && SamplesWide()) { cls = DrawClass.Scene; DrawsOutPost++; return ViewportMode.ScaleK; }
+                //   Stencil-only draws (colorOut == false, e.g. UI clip masks with chmask=0) never write colour and must stay in the HUD path so they align with the UI text they mask.
+                if (colorOut && !cov && SamplesWide()) { cls = DrawClass.Scene; DrawsOutPost++; return ViewportMode.ScaleK; }
                 // 读宽排版界面正交（WidenRewriter.IsUiOrthoWide：画布 = 放宽后的屏幕比）= 游戏按宽分辨率自己排的界面，坐标已经铺满原生宽区域：原样画，不收回中间 16:9。
                 //   10-26 暗黑2 直连菜单（第二层自动表，flags 0x5 没有 LAYOUT 位）：2085 笔被收进中间 1280，右侧露黑 160 像素、界面不居中，菜单认不出
                 if (!cov && ReadsKind(reads, WidenKind.UiOrthoWide)) { cls = DrawClass.Scene; DrawsUiWide++; return ViewportMode.ScaleK; }
