@@ -17,6 +17,8 @@
 #                             为什么按部分切、不按档切（12-13）：编译的内容与档无关，按档切时每片都要把全部六百来个目标编一遍，
 #                             后端源一改（main 上约四成的轮次）每片先花二十多分钟编译就撞时限；同一份夹具放在同一片里跑完所有档，只编一次
 # 退出码：0 全部符合期望；1 有档不符（测试失败）；75 环境不齐（缺系统包 / 层构建不出来），不记成测试失败。
+# 本脚本自身不再有「缺必需特性必须建设备失败」的负对照档（no_depth_clamp 自 D-BYB9 起是绿档）；
+#   各夹具 / run.sh 里的变异负对照仍由它们自己把反证输出包在【负对照开始】/【负对照结束】之间。
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -51,7 +53,7 @@ if [ -n "${S2A_SIM_SHARD:-}" ]; then
         for i in "${!want[@]}"; do [ $(((i + 1) % shard_n)) -ne "$shard_k" ] || picked+=("${want[$i]}"); done
         want=(${picked[@]+"${picked[@]}"})
         [ "$shard_k" -eq 0 ] || run_baseline=0
-    else   # no_depth_clamp 只证「缺必需特性就建不了设备」，main 那片证过；夹具全接上模拟层后在这档只会各自建设备失败，不重复跑
+    else   # no_depth_clamp 归主套件（设备能建、整套契约照跑）；夹具里有依赖深度夹取的对照，不在这一档重跑（退化由 gpl-eds --no-depth-clamp 核）
         part=fixtures:$shard_k/$shard_n; picked=()
         for t in "${want[@]}"; do [ "$t" = no_depth_clamp ] || picked+=("$t"); done
         want=(${picked[@]+"${picked[@]}"})
@@ -262,8 +264,8 @@ check_main() {
             [ "$rc" -eq 0 ] || red no_fmt_filter_blend "run.sh rc=$rc"
             has "$log" "sim fmt caps: RGBA16 filter=0 R32F blend=0" || red no_fmt_filter_blend "后端没如实报 RGBA16 不能过滤 / R32F 不能混合（核心据此退最近点 / 关混合）" ;;
         no_depth_clamp)
-            [ "$rc" -ne 0 ] || red no_depth_clamp "负对照竟然绿了：缺硬门槛 depthClamp 应建设备失败"
-            has "$log" "required feature missing: depthClamp" || red no_depth_clamp "没看到拒绝原因 required feature missing: depthClamp" ;;
+            [ "$rc" -eq 0 ] || red no_depth_clamp "run.sh rc=$rc，缺 depthClamp 仍应建得了设备、契约绿"
+            has "$log" "vk depthClamp: 设备不支持深度夹取，要夹深度的绘制按不夹照画" || red no_depth_clamp "没看到设备对缺 depthClamp 的具名说明（D-BYB9 / D-7QBR）" ;;
         *) echo "未知档：${tier}（可用：${all[*]}）" >&2; exit 64 ;;
     esac
 }
@@ -275,8 +277,7 @@ report() {
         fx=$(sed -n 's/^独立夹具 .*：跑了 \([0-9][0-9]*\) 个，红 [0-9][0-9]* 个.*$/\1/p' "$log")
         [ "${fx:-0}" -gt 0 ] || red "$tier" "一个独立夹具都没跑（日志里没有「跑了 N 个」）"
     else
-        # no_depth_clamp 是负对照（设备就建不出来），按规矩 0 项
-        [ "$tier" = no_depth_clamp ] || [ "$n" -gt 0 ] || red "$tier" "一项检查都没判（日志里没有「共 N 项检查」）"
+        [ "$n" -gt 0 ] || red "$tier" "一项检查都没判（日志里没有「共 N 项检查」）"
     fi
     # 12-17 各夹具实测用时常打进 job 日志（一档一行，名=秒，空格分隔）：按耗时装箱分片的用时表由脚本从这些行生成，不靠人手
     if [ "$part" != main ] && grep -q '^夹具用时 [0-9]*s：' "$log"; then   # 不分片整跑也含独立夹具，一样打
@@ -284,9 +285,6 @@ report() {
     fi
     if [ "$fails" -ne "$before" ]; then show_fail "$log"
     elif [ -n "$fx" ]; then echo "【绿】${tier}（${t}s，独立夹具 ${fx} 个$(sed -n 's/^独立夹具 .*\(，不适用 [0-9][0-9]* 个\)$/\1/p' "$log")）"
-    elif [ "$tier" = no_depth_clamp ]; then   # 负对照：各档输出只进各自日志（run_tier），屏幕上只有这一行按设计「失败」的总结，包进标记
-        echo '【负对照开始】'; echo "负对照·预期：${tier} 建设备失败、拒绝原因 required feature missing: depthClamp"; echo '【负对照结束】'
-        echo "【绿】${tier}（${t}s，负对照 2 项：建设备失败 + 拒绝原因 depthClamp；设备没建成，没有整套检查）"
     else echo "【绿】${tier}（${t}s，检查 ${n} 项 / 整套 ${p} 遍）"; fi
 }
 
