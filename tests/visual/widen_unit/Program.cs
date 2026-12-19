@@ -823,10 +823,39 @@ static class T
             // 11-06 B 几何判据：收缩只给两侧贴画布边的整画布层（宿主按位置切片在 CPU 求 NDC x，WidenCApi.Geom）
             uint FC = WidenSession.TexFlatKnown | WidenSession.TexFlatContent | WidenSession.TexRowConst;
             s.GeomCovers = () => 1; Check("几何铺满（NDC 两侧到 ±1）+ 内容行内不变 → 收缩外推", shrunk, D(shP, new[] { T(25, 128, 72, FC) }));
+            s.GeomCovers = () => 2; Check("几何仅 Y 铺满、X 不铺满（mask 2）→ 不收缩", "CenterNative 0.00000 0.00000 0.00000", D(shP, new[] { T(25, 128, 72, FC) }));
             s.GeomCovers = () => 0; Check("几何只盖一部分（八方2 小地图程序画的细环：贴图均匀、部件不铺满画布）→ 不收缩", "CenterNative 0.00000 0.00000 0.00000", D(shP, new[] { T(25, 128, 72, FC) }));
             s.GeomCovers = () => -1; Check("几何判不出 → 不收缩（保守）", "CenterNative 0.00000 0.00000 0.00000", D(shP, new[] { T(25, 128, 72, FC) }));
             s.GeomCovers = () => -2; Check("没有位置切片（11-06 前的库）→ 照旧收缩", shrunk, D(shP, new[] { T(25, 128, 72, FC) }));
             s.GeomCovers = null;
+            // Frostpunk (Tall 1920x1350, 3-buffer swapchain): mid-frame partial-Y blit from widened scene+UI target (976) onto presented swapchain buffer (2) must use CenterNative, while full-XY present copy stays ScaleK.
+            {
+                var st = new WidenSession(1920, 1350, false, true, false);
+                st.Texture(1, 1280, 720, 1, WidenSession.UseRt);
+                st.Texture(2, 1280, 720, 1, WidenSession.UseRt);
+                st.Texture(3, 1280, 720, 1, WidenSession.UseRt);
+                st.Texture(976, 1280, 720, 1, WidenSession.UseRt);
+                int shT = st.Shader("0:0", true);
+                int[] shTA = new[] { shT, 0, 0, 0, 0, 0 };
+                float[] pT = new float[4];
+                // Present swapchain buffers 1, 2, 3 (each copying from upstream target 976 -> _out = 976, presented = {1,2,3})
+                foreach (uint sb in new uint[] { 1, 2, 3 })
+                {
+                    st.Targets(sb, 0);
+                    st.Draw(0, 1280, 720, 1, shTA, WidenSession.DrawColor, new[] { T(976, 1280, 720) }, pT, out _);
+                    int pl = 0, pr = 1280; float pax = 16; st.Present(sb, ref pl, ref pr, ref pax, 9);
+                }
+                st.Targets(2, 0);
+                st.GeomCovers = () => 1;   // Full X, partial Y (e.g. top HUD / bottom speech bubble snapshot)
+                Check("Frostpunk Tall: 3-buffer swapchain partial-Y blit (mask 1) onto presented buffer -> CenterNative", "CenterNative", $"{st.Draw(0, 1280, 720, 1, shTA, WidenSession.DrawColor, new[] { T(976, 1280, 720) }, pT, out _)}");
+                st.GeomCovers = () => 0;   // Partial X & Y
+                Check("Frostpunk Tall: 3-buffer swapchain partial-XY blit (mask 0) onto presented buffer -> CenterNative", "CenterNative", $"{st.Draw(0, 1280, 720, 1, shTA, WidenSession.DrawColor, new[] { T(976, 1280, 720) }, pT, out _)}");
+                st.GeomCovers = () => 3;   // Full X & Y (end-of-frame present copy)
+                Check("Frostpunk Tall: 3-buffer swapchain full-XY present copy (mask 3) -> ScaleK", "ScaleK", $"{st.Draw(0, 1280, 720, 1, shTA, WidenSession.DrawColor, new[] { T(976, 1280, 720) }, pT, out _)}");
+                st.GeomCovers = () => -1;  // Unknown -> conservative ScaleK
+                Check("Frostpunk Tall: unknown geometry (mask -1) on presented buffer -> ScaleK", "ScaleK", $"{st.Draw(0, 1280, 720, 1, shTA, WidenSession.DrawColor, new[] { T(976, 1280, 720) }, pT, out _)}");
+                st.GeomCovers = null;
+            }
             Check("八方2 小地图底盘型：叠加层整画布视口、采 256×256 圆盘、量过有细节 → 原尺寸居中、不收缩不推", "CenterNative 0.00000 0.00000 0.00000", D(shP, new[] { T(23, 256, 256, WidenSession.TexFlatKnown) }));
             Check("同一层子视口 640×360（不铺满画布）→ 照旧原尺寸居中、不推", "CenterNative 0.00000 0.00000 0.00000", D(shP, new[] { T(20, 128, 72) }, 640, 360));
             Check("铺满画布但采 512×256（放大 2.5 倍，有细节）→ 照旧原尺寸居中", "CenterNative 0.00000 0.00000 0.00000", D(shP, new[] { T(21, 512, 256) }));

@@ -19561,8 +19561,18 @@ static int wdg_ubo(void *u, int binding, int off, uint32_t *bits) {
     if (reg < 0 || reg >= 16 || off < 0) { static uint64_t nl; if (nl++ < 12) MLOG("S2Arm widen geometry: uniform binding %d has no register in pos_ubo (driver slot)", binding); return 0; }
     const p_bind_buf *b = &S.ubo[0][reg];
     if (!b->addr || (uint64_t)off + 4 > b->size) return 0;
-    if (pend_hits(b->addr + (uint64_t)off, 4) || (g_nubd && ubd_hits(b->addr + (uint64_t)off, b->addr + (uint64_t)off + 4))) return 0;   // GPU-side writes in this submission: the CPU sees old values
-    memcpy(bits, (const void *)(uintptr_t)(b->addr + (uint64_t)off), 4); return 1;
+    uint64_t a = b->addr + (uint64_t)off;
+    if (g_nubd && ubd_hits(a, a + 4)) {
+        if (!ubd_covers(a, a + 4)) return 0;
+        ubd_read(a, 4, bits); return 1;
+    }
+    if (pend_hits(a, 4)) {
+        uint64_t g; const uint8_t *cp;
+        if (ubp_get(a, a + 4, &g, &cp)) { memcpy(bits, cp, 4); return 1; }
+        int kind; if (pend_read(a, 4, bits, &kind)) return 1;
+        return 0;
+    }
+    memcpy(bits, (const void *)(uintptr_t)a, 4); return 1;
 }
 static int wd_geom_why(int r, const char *why, const char *key) { static uint64_t n; if (n++ < 24) MLOG("S2Arm widen geometry: vs %s cannot tell (%s)", key ? key : "-", why); return r; }
 static int wd_geom_cb(void) {
@@ -19583,14 +19593,17 @@ static int wd_geom_cb(void) {
         for (int k = 0; k < n; k++) c.vid[k] = (uint32_t)((isz == 2 ? ((const uint16_t *)ib)[k] : ((const uint32_t *)ib)[k]) + di->base_vertex);
     }
     s2a_widen_geom_env env = {wdg_attr, wdg_ubo, &c};
-    float lo = 1e30f, hi = -1e30f;
+    float lox = 1e30f, hix = -1e30f, loy = 1e30f, hiy = -1e30f;
     for (int i = 0; i < (inst < 1 ? 1 : inst); i++) {
-        float mm[2]; int r = s2a_widen_geom(strtoull(vs->key, NULL, 16), vs->pos.bytes, (int)vs->pos.length, c.vid, n, (uint32_t)i, &env, mm);
+        float mm[4]; int r = s2a_widen_geom_xy(strtoull(vs->key, NULL, 16), vs->pos.bytes, (int)vs->pos.length, c.vid, n, (uint32_t)i, &env, mm);
         if (r < 0) return wd_geom_why(-1, s2a_widen_geom_why(), vs->key);
-        if (mm[0] < lo) lo = mm[0]; if (mm[1] > hi) hi = mm[1];
+        if (mm[0] < lox) lox = mm[0]; if (mm[1] > hix) hix = mm[1];
+        if (mm[2] < loy) loy = mm[2]; if (mm[3] > hiy) hiy = mm[3];
     }
-    int r = lo <= -1.0f + 1e-3f && hi >= 1.0f - 1e-3f;
-    static uint64_t nlog; if (nlog++ < 32) MLOG("S2Arm widen geometry: vs %s draw %d vertices x%d instances: NDC x [%.3f, %.3f] -> %s", vs->key, n, inst < 1 ? 1 : inst, lo, hi, r ? "covers the canvas (shrink ok)" : "part of the canvas (no shrink)");
+    int rx = lox <= -1.0f + 1e-3f && hix >= 1.0f - 1e-3f;
+    int ry = loy <= -1.0f + 1e-3f && hiy >= 1.0f - 1e-3f;
+    int r = (rx ? 1 : 0) | (ry ? 2 : 0);
+    static uint64_t nlog; if (nlog++ < 32) MLOG("S2Arm widen geometry: vs %s draw %d vertices x%d instances: NDC x [%.3f, %.3f] y [%.3f, %.3f] -> mask %d", vs->key, n, inst < 1 ? 1 : inst, lox, hix, loy, hiy, r);
     return r;
 }
 static int first_draw_covers(int i, id<MTLTexture> t, NSUInteger level) {
