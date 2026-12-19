@@ -737,15 +737,13 @@ static void wd_dispatch(NvShader *cs, uint32_t *gx, uint32_t *gy, int indirect) 
     pthread_mutex_unlock(&g_wd_mu);
 }
 static uint64_t g_wd_pb_frame = ~0ull, g_wd_pb_src, g_wd_pb_dst;
-static __strong id<MTLTexture> g_wd_pb_sm, g_wd_pb_dm;
+static __strong id<MTLTexture> g_wd_pb_sm;
 static void wd_draw(NvProg *pr) {
     if (__builtin_expect(g_wd_prof < 0, 0)) g_wd_prof = getenv("S2A_WIDEN_PROF") != NULL;
     pthread_mutex_lock(&g_wd_mu);
     if (!g_wd_prof) wd_draw_(pr);
     else { uint64_t c0[2] = {0, 0}, c1[2] = {0, 0}; thread_selfcounts(1, c0, sizeof c0); wd_draw_(pr); thread_selfcounts(1, c1, sizeof c1); g_wd_prof_t += c1[0] - c0[0]; g_wd_prof_n++; }   // 本线程用户态指令数（不受抢占影响）
-    id<MTLTexture> pbs = g_wd_pb_sm, pbd = g_wd_pb_dm; g_wd_pb_sm = nil; g_wd_pb_dm = nil;
     pthread_mutex_unlock(&g_wd_mu);
-    if (pbs && pbd) enc_b_copy_texture(blit(), pbs, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(pbd.width, pbd.height, 1), pbd, 0, 0, MTLOriginMake(0, 0, 0));
 }
 // 片元实际采样的贴图表（贴图槽 TEX + 常量缓冲里的无绑定句柄 TEXU），持 g_rmu 调；wd_draw_ 进核心的笔与跳过核心的铺满层登记（s2a_widen_note_fill）共用
 static int wd_frag_tex(__unsafe_unretained NvShader *fs, s2a_widen_tex *tx, tex_t *txt) {
@@ -864,15 +862,16 @@ static void wd_draw_(NvProg *pr) {
     if (c0m_ok && c0) { c0_last = c0m; c0_ser = c0->serial; c0_gen = g_ser_gen; }
     // Partial-canvas opaque 2D snapshot from a widened source onto a widened target (e.g. Frostpunk UI overlay snapshots on 3-buffer swapchains):
     // CenterNative aligns the middle 16:9 [pad, pad+h0) band, but Hor UI widgets whose geometry extends slightly beyond y_game < 0 or > 720 (e.g. top bar and top of -30C dial)
-    // sample the swapchain outside [pad, pad+h0) and read black if those bands were never populated. Seed the target once per frame with a 1:1 full-texture copy from the widened source.
+    // sample the swapchain outside [pad, pad+h0) and read black if those bands were never populated. Seed the target in-pass once per frame (without ending the pass or flushing ubd).
     if (g_wd_mode == S2A_WIDEN_CENTER && (in.flags & S2A_WIDEN_DRAW_OPAQUE) && !d0 && ntx == 1 && c0 && c0->serial != txt[0].serial &&
         (g_wd_pb_frame != g_wd_frame || g_wd_pb_dst != c0->serial || g_wd_pb_src != txt[0].serial)) {
         if (!c0m_ok) { c0m = tex_mtl(c0); c0m_ok = 1; }
         id<MTLTexture> sm = tex_mtl(&txt[0]);
-        if (c0m && sm && c0m != sm && c0m.width == sm.width && c0m.height == sm.height && c0m.pixelFormat == sm.pixelFormat &&
+        if (c0m && sm && c0m != sm && c0m.width == sm.width && c0m.height == sm.height &&
+            c0m.textureType == MTLTextureType2D && sm.textureType == MTLTextureType2D &&
             c0m.sampleCount == 1 && sm.sampleCount == 1 && (rs_ch(c0m) > c0->d.height || rs_cw(c0m) > c0->d.width)) {
             g_wd_pb_frame = g_wd_frame; g_wd_pb_dst = c0->serial; g_wd_pb_src = txt[0].serial;
-            g_wd_pb_sm = sm; g_wd_pb_dm = c0m;
+            g_wd_pb_sm = sm;
         }
     }
     if (out.want_flat) for (int i = 0; i < ntx; i++) if (tx[i].id == out.want_flat) { wd_flat_want(&txt[i]); break; }   // 核心点名：这张只因尺寸被判有细节、还没量过   // 顶点外推参数（S2A_WIDEN_PUSH_SLOT，回放层 bind_vbufs 绑；不外推的笔核心给 0）

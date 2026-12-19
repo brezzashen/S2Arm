@@ -21670,6 +21670,7 @@ static int gmem_uses(NvShader *s) {
 }
 static void gmem_count_draw(NvProg *pr) { g_gmem_draws_all++; for (int i = 0; i < 5; i++) if (gmem_uses(pr->sh[i])) { g_gmem_draws++; break; } }
 
+static void wd_preblit_draw(id en, id<MTLTexture> sm);
 static void draw(const p_draw *dw, const p_draw_idx *di) {
     memset(g_ind_drv0, 0, sizeof g_ind_drv0); g_ind_binst_ent = NULL;
     // 多边形（9）与四边形条带（8）：Metal 没有这两种图元，按顶点顺序换成等价的三角扇（6）/ 三角条带（5）再画（同 OpenGL 的定义：凸多边形 = 以首顶点为轴的扇，
@@ -21874,6 +21875,7 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
         memset(g_wd_push, 0, sizeof g_wd_push); }
     if (g_vcap_hit) { g_vcap_hit = 0; FILE *vf = fopen(g_vcap_path, "a"); if (vf) { fprintf(vf, "# widen mode %d push d %.6f threshold² %.6f shrink %.6f (vs_push: pushed when t² > threshold², and without shrink t² < threshold² × 1.012)\n", g_wd_mode, g_wd_push[0], g_wd_push[1], g_wd_push[2]); fclose(vf); } }   // DM_NVN_VCAP: this draw's push (vcap_draw)
     if (g_wd_side_on || g_wd_row_on) wd_page_clear(en);   // S2Arm widen: a 16:9 page starts at this draw; its side strips are cleared before any of this draw's state is set (the clear resets it)
+    if (g_wd_pb_sm) { id<MTLTexture> pbs = g_wd_pb_sm; g_wd_pb_sm = nil; wd_preblit_draw(en, pbs); }   // S2Arm widen: seed widened snapshot target 1:1 in-pass (no blit/ubd_flush)
     { uint32_t r5[5]; if (wd_p2_want_self(R.has_rt && R.rt.n > 0 ? R.rt.color[0] : NULL, r5)) wd_p2_self_clear(en, r5); }   // S2Arm widen: fallback sentinel in the world target's side bands when the game did not clear it this frame
     if (ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; if (fault_enc_on()) fault_enc_mark(en, [NSString stringWithFormat:@"draw vertex %s fragment %s", pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-"]); }
     enc_r_slot27(en, cur_ps_round, cur_ps_pb, cur_ps_pbst);
@@ -23514,6 +23516,49 @@ static void wd_page_clear(id<MTL4RenderCommandEncoder> en) {
         if (y1 > (long)g_pass.th) y1 = (long)g_pass.th;
         if (y1 > y0) clr_tri(en, ps, ds, (MTLScissorRect){0, (NSUInteger)y0, g_pass.tw, (NSUInteger)(y1 - y0)}, g_pass.tw, g_pass.th, v, 0, 0);
     }
+    clr_note(0, 0, 0);
+}
+// S2Arm widen: seed a widened snapshot target 1:1 from its widened source inside the already-open render pass (no rp_end / blit / ubd_flush)
+static void wd_preblit_draw(id en, id<MTLTexture> sm) {
+    if (!en || !sm || !g_pass.cfmt[0] || pf_int_kind((MTLPixelFormat)g_pass.cfmt[0]) != 0 || fmt_int_or_ds(sm.pixelFormat)) return;
+    static id<MTLFunction> vf, ff; static id tab; static NSMutableDictionary<NSData *, id<MTLRenderPipelineState>> *psos; static int failed;
+    if (failed) return;
+    if (!vf) {
+        static const char *src =
+            "#include <metal_stdlib>\nusing namespace metal;\n"
+            "vertex float4 wd_pb_vs(uint id [[vertex_id]]) { return float4(id == 1 ? 3.f : -1.f, id == 2 ? 3.f : -1.f, 0.f, 1.f); }\n"
+            "fragment float4 wd_pb_fs(float4 p [[position]], texture2d<float> t [[texture(0)]]) { return t.read(uint2(p.xy)); }\n";
+        NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(src) options:nil error:&e];
+        vf = [lib newFunctionWithName:@"wd_pb_vs"]; ff = [lib newFunctionWithName:@"wd_pb_fs"];
+        tab = vf && ff ? rec_table(tab_new(0, 1, 0, &e)) : nil;
+        if (!tab) { failed = 1; MLOG("【红】 widen preblit: cannot build shader/table: %s", e.localizedDescription.UTF8String); return; }
+        psos = [NSMutableDictionary dictionary];
+    }
+    clr_key k; memset(&k, 0, sizeof k); k.slot = 0; k.kind = 0; k.mask = 0xf; memcpy(k.cfmt, g_pass.cfmt, sizeof k.cfmt); k.dfmt = g_pass.dfmt; k.sfmt = g_pass.sfmt; k.samples = g_pass.samples;
+    NSData *kd = [NSData dataWithBytes:&k length:sizeof k];
+    id<MTLRenderPipelineState> ps = psos[kd];
+    if (!ps) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = vf; d.fragmentFunction = ff; d.rasterSampleCount = g_pass.samples ? g_pass.samples : 1;
+        for (int i = 0; i < 8; i++) if (g_pass.cfmt[i]) { d.colorAttachments[i].pixelFormat = (MTLPixelFormat)g_pass.cfmt[i]; d.colorAttachments[i].writeMask = i == 0 ? MTLColorWriteMaskAll : MTLColorWriteMaskNone; }
+        if (g_pass.dfmt) d.depthAttachmentPixelFormat = (MTLPixelFormat)g_pass.dfmt;
+        if (g_pass.sfmt) d.stencilAttachmentPixelFormat = (MTLPixelFormat)g_pass.sfmt;
+        NSError *e = nil; ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&e];
+        if (!ps) return;
+        psos[kd] = ps;
+    }
+    id<MTLDepthStencilState> ds = clr_dss(0, 0); if (!ds) return;
+    tab_tex(tab, sm, 0);
+    enc_r_table(en, tab, MTLRenderStageFragment);
+    enc_r_pso(en, ps); g_enc_pso = nil; enc_r_dss(en, ds); g_enc_dss = nil;
+    if (g_enc_vis) { enc_r_visibility(en, MTLVisibilityResultModeDisabled, 0); g_enc_vis = 0; }
+    enc_r_viewport(en, (MTLViewport){0, 0, (double)g_pass.tw, (double)g_pass.th, 0, 1});
+    enc_r_scissor(en, (MTLScissorRect){0, 0, g_pass.tw, g_pass.th});
+    enc_r_cull(en, MTLCullModeNone); enc_r_fill(en, MTLTriangleFillModeFill); enc_r_depth_bias(en, 0, 0, 0); enc_r_depth_clip(en, YES);
+    g_ed.ok = 0;
+    g_udc_precise = 1;
+    enc_r_draw(en, MTLPrimitiveTypeTriangle, 0, 3);
+    enc_r_table(en, g_ft, MTLRenderStageFragment);
     clr_note(0, 0, 0);
 }
 // S2Arm widen: write the fallback sentinel (black, alpha WD_P2_DA) into the two side bands of colour target 0 (widen_glue.inc wd_p2_want_self), as wd_page_clear does its strips
