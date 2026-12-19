@@ -373,6 +373,33 @@ namespace S2Arm.Gfx.Widen
             }
             catch (Exception e) { Err(e); return -1; }
         }
+        /// <summary>Evaluate NDC x and y bounds across vertices: bit 0 = covers X [-1, 1], bit 1 = covers Y [-1, 1], -1 = unknown. mnmx writes [minX, maxX, minY, maxY] when non-null.</summary>
+        [UnmanagedCallersOnly(EntryPoint = "s2a_widen_geom_xy")]
+        public static int GeomXY(ulong key, byte* slice, int len, uint* vids, int n, uint inst, GeomEnvC* env, float* mnmx)
+        {
+            try
+            {
+                if (slice == null || len <= 0 || vids == null || n <= 0 || n > 64 || env == null) return -1;
+                if (!s_slices.TryGetValue(key, out SpirvPosSlice ps)) { ps = SpirvPosSlice.FromPacked(new ReadOnlySpan<byte>(slice, len).ToArray()); if (s_slices.Count > 4096) s_slices.Clear(); s_slices[key] = ps; }
+                if (ps == null) { SetWhy("切片解不开"); return -1; }
+                GeomEvals++; s_genv.E = env; s_genv.Failed = false; s_genv.Iid = inst;
+                float mnx = float.MaxValue, mxx = float.MinValue, mny = float.MaxValue, mxy = float.MinValue;
+                for (int i = 0; i < n; i++)
+                {
+                    s_genv.Vid = vids[i];
+                    if (!ps.Eval(s_genv, out float x, out float y, out float w) || !(w > 1e-6f)) { GeomFails++; SetWhy(s_genv.Failed ? $"读不到{s_genv.What}（顶点 {vids[i]}）" : ps.LastFail ?? $"w = {w}"); return -1; }
+                    float tx = x / w, ty = y / w;
+                    if (tx < mnx) mnx = tx; if (tx > mxx) mxx = tx;
+                    if (ty < mny) mny = ty; if (ty > mxy) mxy = ty;
+                }
+                if (mnmx != null) { mnmx[0] = mnx; mnmx[1] = mxx; mnmx[2] = mny; mnmx[3] = mxy; }
+                int mask = 0;
+                if (mnx <= -1f + 1e-3f && mxx >= 1f - 1e-3f) mask |= 1;
+                if (mny <= -1f + 1e-3f && mxy >= 1f - 1e-3f) mask |= 2;
+                return mask;
+            }
+            catch (Exception e) { Err(e); return -1; }
+        }
         static byte* s_why;
         static void SetWhy(string w) { if (s_why == null) s_why = (byte*)NativeMemory.Alloc(512); int n = Encoding.UTF8.GetBytes((w ?? "").AsSpan(0, Math.Min((w ?? "").Length, 160)), new Span<byte>(s_why, 511)); s_why[n] = 0; }
         /// <summary>上一次 s2a_widen_geom 返回 −1 的原因（UTF-8，宿主打日志用）。</summary>
