@@ -3452,6 +3452,31 @@ static class T
             Check("按更新段绑：改深度项后仍改写 P00 = P00 / K（手算 1.3579951 / 1.221875）、[10] 是新值 −1.0004", $"{P00 / K:F5} -1.00040", $"{Fl(e2)[0]:F5} {Fl(e2)[10]:F5}");
             Check("按更新段绑：改前两会话出数相同且有改写", true, n1 == n2 && n1 > 0);
         }
+        // Stencil-only UI mask on _out (colorOut == false, e.g. Frostpunk 0100B1C0249B4000 speech-bubble mask 4deddbbd03a37da7_b with chmask=0):
+        // must stay CenterNative (y + pad) like the UI text it masks, never ScaleK (y * ky) via FirstToOut or DrawsOutPost.
+        {
+            var s = new WidenSession(1920, 1350, false, true, false);
+            int[] sh = { 0, 0, 0, 0, 0, 0 }; Span<float> pu = stackalloc float[4];
+            s.Texture(1, 1280, 720, 1, WidenSession.UseRt);
+            s.Texture(951, 1280, 720, 1, WidenSession.UseRt);
+            s.Texture(1029, 4096, 176, 1, 0);
+            int l = 0, r = 1280, t = 0, b = 720; float ax = 0;
+            s.Present(1, ref l, ref r, ref t, ref b, ref ax, 1f);   // register target 1 as _out
+            s.Targets(1, 946);
+            var wideTex = new[] { new WidenSession.Tex { Id = 951, W = 1280, H = 720, Scale = 1 } };
+            var fontTex = new[] { new WidenSession.Tex { Id = 1029, W = 4096, H = 176, Scale = 1 } };
+            // 1) Stencil-only draw before first color draw: must stay CenterNative and must not consume _outFresh
+            ViewportMode mStencilFirst = s.Draw(0, 1280, 720, 1, sh, 0, wideTex, pu, out _);
+            ViewportMode mFirstColor = s.Draw(0, 1280, 720, 1, sh, WidenSession.DrawColor, wideTex, pu, out _);
+            // 2) Stencil-only UI mask after first color draw, declaring a widened texture: must stay CenterNative, not ScaleK
+            ViewportMode mStencilUi = s.Draw(0, 1280, 720, 1, sh, 0, wideTex, pu, out _);
+            // 3) UI text draw sampling font atlas: CenterNative
+            ViewportMode mTextUi = s.Draw(0, 1280, 720, 1, sh, WidenSession.DrawColor, fontTex, pu, out _);
+            // 4) Real color post-process sampling widened texture: still ScaleK (DrawsOutPost)
+            ViewportMode mPostColor = s.Draw(0, 1280, 720, 1, sh, WidenSession.DrawColor, wideTex, pu, out _);
+            Check("stencil-only UI mask on _out (before FirstToOut): CenterNative and preserves FirstToOut", "CenterNative ScaleK", $"{mStencilFirst} {mFirstColor}");
+            Check("stencil-only UI mask on _out (sampling wide tex): CenterNative aligned with UI text, color post still ScaleK", "CenterNative CenterNative ScaleK", $"{mStencilUi} {mTextUi} {mPostColor}");
+        }
         Console.WriteLine($"\n共 {total} 项，失败 {fails} 项");
         return fails;
     }

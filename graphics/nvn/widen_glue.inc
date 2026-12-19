@@ -889,7 +889,8 @@ static void wd_draw_(NvProg *pr) {
         for (int st = 0; st < 5; st++) if (g_wd_had[st]) { for (int r = 0; r < 16; r++) g_wd_gpu[st][r] = 0; g_wd_had[st] = 0; g_args_dirty[st] = 1; }
         return;
     }
-    in.target_scale = 1; in.flags = (c0 ? S2A_WIDEN_DRAW_COLOR | S2A_WIDEN_DRAW_WRITES : 0) | (c0 && !(S.color.blend_en & 1) && (S.chmask.mask & 0xf) == 0xf ? S2A_WIDEN_DRAW_OPAQUE : 0) | (wd_shader_fragc_ok(pr->sh[1]) ? S2A_WIDEN_DRAW_FRAGCOORD : 0)
+    int c0_write = c0 && (S.chmask.mask & 0xf) != 0;
+    in.target_scale = 1; in.flags = (c0_write ? S2A_WIDEN_DRAW_COLOR | S2A_WIDEN_DRAW_WRITES : 0) | (c0_write && !(S.color.blend_en & 1) && (S.chmask.mask & 0xf) == 0xf ? S2A_WIDEN_DRAW_OPAQUE : 0) | (wd_shader_fragc_ok(pr->sh[1]) ? S2A_WIDEN_DRAW_FRAGCOORD : 0)
                | (d0 && S.ds.dt && S.ds.dw ? S2A_WIDEN_DRAW_DEPTH_WRITE : 0) | (g_wd_inst > 1 ? S2A_WIDEN_DRAW_INSTANCED : 0) | (g_wd_vc > 6 ? S2A_WIDEN_DRAW_PATCHES : 0);   // 写深度（同 pso 的 depthWriteEnabled：要深度目标与深度测试）：核心不外推   // 读片元坐标：核心给屏幕尺寸常量原值、片元坐标按 frag_scale_x 除回客体坐标；
     //   本回放层把颜色清屏（OP_CLEAR_COLOR → s2a_widen_target_cleared）、贴图拷贝（copy_t2t）、计算写图像（wd_dispatch）都报给核心：核心据此判放宽目标两侧带本帧有没有确定内容（S2A_WIDEN_DRAW_WRITES）；
     //   颜色目标 0 不混合、四通道全写 = 不透明（S2A_WIDEN_DRAW_OPAQUE：本帧第一笔不透明铺满全宽就不用先清两侧）
