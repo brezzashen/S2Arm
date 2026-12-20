@@ -350,7 +350,7 @@ namespace S2Arm.Gfx.Widen
             Frame.NoteCanvas(vpX, vpW, vpH);
             bool page = Frame.TargetWide && !Frame.TargetNative && colorOut && (Frame.PageActive || TryBeginPage(vpX, vpW, vpH, targetScale > 0 ? targetScale : 1f, tex));
             bool fullOut = true;
-            if (colorOut && Frame.TargetWide && !Frame.TargetNative && !page && wide && _depth == 0 && (Frame.IsOutTarget || Frame.IsPresentedTarget) && GeomCovers != null)
+            if (colorOut && Frame.TargetWide && !Frame.TargetNative && !page && wide && (flags & DrawDepthWrite) == 0 && (Frame.IsOutTarget || Frame.IsPresentedTarget) && GeomCovers != null)
             {
                 int g = GeomCovers();
                 if (g >= 0) fullOut = Rewriter.Tall ? (g & 2) != 0 : (g & 1) != 0;

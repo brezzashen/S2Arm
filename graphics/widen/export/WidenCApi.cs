@@ -381,7 +381,7 @@ namespace S2Arm.Gfx.Widen
         {
             try
             {
-                if (slice == null || len <= 0 || vids == null || n <= 0 || n > 64 || env == null) return -1;
+                if (slice == null || len <= 0 || vids == null || n <= 0 || n > 2048 || env == null) return -1;
                 if (!s_slices.TryGetValue(key, out SpirvPosSlice ps)) { ps = SpirvPosSlice.FromPacked(new ReadOnlySpan<byte>(slice, len).ToArray()); if (s_slices.Count > 4096) s_slices.Clear(); s_slices[key] = ps; }
                 if (ps == null) { SetWhy("切片解不开"); return -1; }
                 GeomEvals++; s_genv.E = env; s_genv.Failed = false; s_genv.Iid = inst; float mn = float.MaxValue, mx = float.MinValue;
@@ -402,7 +402,7 @@ namespace S2Arm.Gfx.Widen
         {
             try
             {
-                if (slice == null || len <= 0 || vids == null || n <= 0 || n > 64 || env == null) return -1;
+                if (slice == null || len <= 0 || vids == null || n <= 0 || n > 2048 || env == null) return -1;
                 if (!s_slices.TryGetValue(key, out SpirvPosSlice ps)) { ps = SpirvPosSlice.FromPacked(new ReadOnlySpan<byte>(slice, len).ToArray()); if (s_slices.Count > 4096) s_slices.Clear(); s_slices[key] = ps; }
                 if (ps == null) { SetWhy("切片解不开"); return -1; }
                 GeomEvals++; s_genv.E = env; s_genv.Failed = false; s_genv.Iid = inst;

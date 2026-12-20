@@ -19508,7 +19508,7 @@ static int attr_read(int a, const p_draw *dw, const p_draw_idx *di, float P[64][
 //   pools, GPU writes queued in this submission all refused the same way), uniforms from guest memory (the game's own values, not the widen-rewritten copy).
 //   Returns 1 covers (NDC x reaches -1 and +1), 0 part of the canvas, -1 cannot tell, -2 no slice (libraries built before 11-06: unchanged behaviour)
 static const p_draw *g_wdg_dw; static const p_draw_idx *g_wdg_di; static __unsafe_unretained NvProg *g_wdg_pr;
-typedef struct { const p_draw *dw; const p_draw_idx *di; NvShader *vs; int n; uint32_t vid[64]; } wdg_ctx;
+typedef struct { const p_draw *dw; const p_draw_idx *di; NvShader *vs; int n; uint32_t vid[2048]; } wdg_ctx;
 // Vertex attribute formats the geometry check decodes (what the shader sees after the fetch: normalized -> float, integer -> integer bits); packed / RG11B10 are refused
 static int wdg_fmt(MTLVertexFormat f, int *kind, int *comps, int *csz) {   // kind: 0 f32, 1 f16, 2 unorm, 3 snorm, 4 uint, 5 sint
     switch (f) {
@@ -19568,11 +19568,13 @@ static int wdg_ubo(void *u, int binding, int off, uint32_t *bits) {
     }
     if (pend_hits(a, 4)) {
         uint64_t g; const uint8_t *cp;
-        if (ubp_get(a, a + 4, &g, &cp)) { memcpy(bits, cp, 4); return 1; }
+        if (ubp_get(a, a + 4, &g, &cp)) { ubq_cpu(g_ubp_q); memcpy(bits, cp, 4); return 1; }
         int kind; if (pend_read(a, 4, bits, &kind)) return 1;
         return 0;
     }
-    memcpy(bits, (const void *)(uintptr_t)a, 4); return 1;
+    const uint8_t *hp = nvn_host_ptr(a, 4);
+    if (!hp) return 0;
+    memcpy(bits, hp, 4); return 1;
 }
 static int wd_geom_why(int r, const char *why, const char *key) { static uint64_t n; if (n++ < 24) MLOG("S2Arm widen geometry: vs %s cannot tell (%s)", key ? key : "-", why); return r; }
 static int wd_geom_cb(void) {
@@ -19583,7 +19585,7 @@ static int wd_geom_cb(void) {
     if (vs->pos_st < 0) return wd_geom_why(-1, "bad slice", vs->key);
     if ((dw && dw->ind) || (di && di->ind) || (!dw && !di)) return wd_geom_why(-1, "indirect / no draw", vs->key);   // indirect: the vertex count is on the GPU
     int n = dw ? dw->count : di->count, inst = dw ? dw->instances : di->instances;
-    if (n < 1 || n > 64) return wd_geom_why(-1, "vertex count not 1..64", vs->key);
+    if (n < 1 || n > 2048) return wd_geom_why(-1, "vertex count not 1..2048", vs->key);
     if (inst > 4) return 0;   // instanced scatter (more than 4 instances) is not a canvas-covering quad (same as GeomCoversNow)
     static wdg_ctx c; c.dw = dw; c.di = di; c.vs = vs; c.n = n;
     if (dw) { for (int k = 0; k < n; k++) c.vid[k] = (uint32_t)(dw->first + k); }
