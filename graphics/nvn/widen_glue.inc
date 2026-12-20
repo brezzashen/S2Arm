@@ -838,7 +838,9 @@ static void wd_draw_(NvProg *pr) {
             return;
         } }
     for (int st = 0; st < 5; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (sh) in.shader[st] = wd_sh(st, sh); wd_bind_stage(st, sh); }
-    s2a_widen_draw_out out; g_wd_mode = s2a_widen_draw(&in, &out); wd_uvx_set(g_wd_mode);
+    s2a_widen_draw_out out; g_wd_mode = s2a_widen_draw(&in, &out);
+    int fc_center = g_wd_mode == S2A_WIDEN_CENTER && (in.flags & S2A_WIDEN_DRAW_FRAGCOORD) != 0;
+    wd_uvx_set(fc_center ? S2A_WIDEN_HOR : g_wd_mode);   // CenterNative + gl_FragCoord: gl_FragCoord is already in widened target space; divide by target k/ky below and skip uvx_fill (+pad would double-shift)
     // 纯 2D 帧：数各目标的 HOR 笔数（上屏时取最多的作世界目标）。回退中没有笔按放宽画，改数全部笔——
     //   否则回退期间游戏换了目标（植物大战僵尸开机黑屏回退后第 335 次出图起）新目标进不了小环，再不放哨兵、回退锁死
     if ((g_wd_mode == S2A_WIDEN_HOR || g_p2_fb) && c0 && s2a_widen_pure2d()) {
@@ -848,10 +850,12 @@ static void wd_draw_(NvProg *pr) {
     static __strong id<MTLTexture> c0_last; static uint64_t c0_ser = ~0ull, c0_gen = ~0ull;
     id<MTLTexture> c0m = nil; int c0m_ok = 0;
     if (c0 && c0->serial == c0_ser && c0_gen == g_ser_gen) { c0m = c0_last; c0m_ok = 1; }
-    { float tk = 1.0f, tky = 1.0f; if ((g_wd_mode == S2A_WIDEN_SCALEK || g_wd_mode == S2A_WIDEN_HOR) && c0 && c0->d.width) { if (!c0m_ok) { c0m = tex_mtl(c0); c0m_ok = 1; } NSUInteger mw = c0m.width, mh = c0m.height; if (mw) tk = (float)mw / (float)c0->d.width; if (mh && c0->d.height) tky = (float)mh / (float)c0->d.height; }
+    { float tk = 1.0f, tky = 1.0f; if ((g_wd_mode == S2A_WIDEN_SCALEK || g_wd_mode == S2A_WIDEN_HOR || fc_center) && c0 && c0->d.width) { if (!c0m_ok) { c0m = tex_mtl(c0); c0m_ok = 1; } NSUInteger mw = c0m.width, mh = c0m.height; if (mw) tk = (float)mw / (float)c0->d.width; if (mh && c0->d.height) tky = (float)mh / (float)c0->d.height; }
       uint8_t six[72]; float sv[72], svy[72]; int sn = wd_tex_scales(pr->sh[1], tk, six, sv, tky, svy);
       int fc = (in.flags & S2A_WIDEN_DRAW_FRAGCOORD) != 0;
-      wd_rscale(fc ? out.frag_scale_x : 1.0f, sn, six, sv, fc ? s2a_widen_frag_scale_y() : 1.0f, svy); }
+      float fsx = fc ? (fc_center && c0m && c0 && c0->d.width ? (float)rs_cw(c0m) / (float)c0->d.width : out.frag_scale_x) : 1.0f;
+      float fsy = fc ? (fc_center && c0m && c0 && c0->d.height ? (float)rs_ch(c0m) / (float)c0->d.height : s2a_widen_frag_scale_y()) : 1.0f;
+      wd_rscale(fsx, sn, six, sv, fsy, svy); }
     g_wd_side_on = (out.flags & S2A_WIDEN_OUT_PAGE_SIDES) && s2a_widen_page_sides(g_wd_sides);
     g_wd_row_on = (out.flags & S2A_WIDEN_OUT_PAGE_SIDES) && s2a_widen_page_rows(g_wd_rows);   // 窄屏：页只占中间 [pad, pad+h0) 行，上下两条没人写（10-28 B06）
     wd_trace("core", &in, ntx, tx);

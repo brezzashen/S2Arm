@@ -2981,6 +2981,40 @@ static class T
             Check("stencil-only UI mask on _out (before FirstToOut): CenterNative and preserves FirstToOut", "CenterNative ScaleK", $"{mStencilFirst} {mFirstColor}");
             Check("stencil-only UI mask on _out (sampling wide tex): CenterNative aligned with UI text, color post still ScaleK", "CenterNative CenterNative ScaleK", $"{mStencilUi} {mTextUi} {mPostColor}");
         }
+        // Partial-canvas UI text draw on _out with depth/stencil buffer bound (d != 0, depthWrite == false, e.g. Frostpunk citizen subtitles
+        // fs ffe0bd054ed48368 sampling font atlas + widened mask c967 on c976 d4): GeomCovers must run and route partial-Y UI to CenterNative,
+        // while full-canvas post-process (mask 3) and depth-writing 3D draws (DrawDepthWrite) stay ScaleK.
+        {
+            var s = new WidenSession(1920, 1350, false, true, false);
+            int[] sh = { 0, 0, 0, 0, 0, 0 }; Span<float> pu = stackalloc float[4];
+            s.Texture(976, 1280, 720, 1, WidenSession.UseRt);
+            s.Texture(967, 1280, 720, 1, WidenSession.UseRt);
+            s.Texture(4, 1280, 720, 1, WidenSession.UseRt);
+            s.Texture(1095, 4096, 2648, 1, 0);
+            int l = 0, r = 1280, t = 0, b = 720; float ax = 0;
+            s.Present(976, ref l, ref r, ref t, ref b, ref ax, 1f);   // register target 976 as _out
+            s.Targets(976, 4);
+            var wideTex = new[] { new WidenSession.Tex { Id = 967, W = 1280, H = 720, Scale = 1 } };
+            var subTex = new[]
+            {
+                new WidenSession.Tex { Id = 1095, W = 4096, H = 2648, Scale = 1 },
+                new WidenSession.Tex { Id = 967, W = 1280, H = 720, Scale = 1 },
+            };
+            // Consume _outFresh with full-canvas first composite
+            s.GeomCovers = () => 3;
+            ViewportMode mFirst = s.Draw(0, 1280, 720, 1, sh, WidenSession.DrawColor, wideTex, pu, out _);
+            // 1) Partial-Y masked UI text on _out with d=4 (no DrawDepthWrite): must stay CenterNative
+            s.GeomCovers = () => 0;
+            ViewportMode mSubText = s.Draw(0, 1280, 720, 1, sh, WidenSession.DrawColor, subTex, pu, out _);
+            // 2) Full-canvas post-process on _out with d=4 (no DrawDepthWrite): must stay ScaleK
+            s.GeomCovers = () => 3;
+            ViewportMode mFullPost = s.Draw(0, 1280, 720, 1, sh, WidenSession.DrawColor, wideTex, pu, out _);
+            // 3) Depth-writing 3D draw on _out with d=4 (DrawDepthWrite): must stay ScaleK
+            s.GeomCovers = () => 0;
+            ViewportMode mDepthWrite = s.Draw(0, 1280, 720, 1, sh, WidenSession.DrawColor | WidenSession.DrawDepthWrite, wideTex, pu, out _);
+            Check("partial-Y masked UI text on _out with depth/stencil bound (no depthWrite): CenterNative; full post & depth-write stay ScaleK",
+                "ScaleK CenterNative ScaleK ScaleK", $"{mFirst} {mSubText} {mFullPost} {mDepthWrite}");
+        }
         return fails;
     }
 }
