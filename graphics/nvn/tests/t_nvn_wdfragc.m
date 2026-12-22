@@ -57,7 +57,7 @@ int main(void) {
         VERIFY(wd_shader_fragc_ok(sh_bad) == 0, "8 fragc=1 exact=0 wd_fragc_imgw=0 -> blocked");
         VERIFY(wd_shader_fragc_ok(sh_exact) == 1, "9 fragc=1 exact=1 -> allowed");
 
-        printf("%s t_nvn_wdfragc: %u checks, %u failed\n", failures ? "FAIL" : "PASS", checks, failures);
+        printf("%s t_nvn_wdfragc：%u 项，%u 项失败\n", failures ? "✗" : "✓", checks, failures);
         return failures != 0;
     }
 }

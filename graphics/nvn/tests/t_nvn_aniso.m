@@ -50,7 +50,7 @@ int main(void) {
         MTLSamplerDescriptor *d5 = samp_desc(p_red);
         VERIFY(d5.maxAnisotropy == 1, "6 S2A_ANISO=16 reduction -> aniso=%lu (expect 1)", (unsigned long)d5.maxAnisotropy);
 
-        printf("%s t_nvn_aniso: %u checks, %u failed\n", failures ? "FAIL" : "PASS", checks, failures);
+        printf("%s t_nvn_aniso：%u 项，%u 项失败\n", failures ? "✗" : "✓", checks, failures);
         return failures != 0;
     }
 }
