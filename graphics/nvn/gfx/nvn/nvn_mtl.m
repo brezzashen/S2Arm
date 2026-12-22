@@ -23524,7 +23524,9 @@ static void wd_page_clear(id<MTL4RenderCommandEncoder> en) {
     }
     clr_note(0, 0, 0);
 }
-// S2Arm widen: seed a widened snapshot target 1:1 from its widened source inside the already-open render pass (no rp_end / blit / ubd_flush)
+// S2Arm widen: seed a widened snapshot target from its widened source inside the already-open render pass (no rp_end / blit / ubd_flush).
+//   Source and target share the canvas, not always the storage: with internal resolution (S2A_RES_SCALE 1.5) the swapchain target is 1920×1350 while the
+//   snapshot source 976 stays 1280×900 (12-23 Frostpunk Duo save, day 16). Each target pixel reads the source texel at the same canvas position (nearest).
 static void wd_preblit_draw(id en, id<MTLTexture> sm) {
     if (!en || !sm || !g_pass.cfmt[0] || pf_int_kind((MTLPixelFormat)g_pass.cfmt[0]) != 0 || fmt_int_or_ds(sm.pixelFormat)) return;
     static id<MTLFunction> vf, ff; static id tab; static NSMutableDictionary<NSData *, id<MTLRenderPipelineState>> *psos; static int failed;
@@ -23532,8 +23534,9 @@ static void wd_preblit_draw(id en, id<MTLTexture> sm) {
     if (!vf) {
         static const char *src =
             "#include <metal_stdlib>\nusing namespace metal;\n"
-            "vertex float4 wd_pb_vs(uint id [[vertex_id]]) { return float4(id == 1 ? 3.f : -1.f, id == 2 ? 3.f : -1.f, 0.f, 1.f); }\n"
-            "fragment float4 wd_pb_fs(float4 p [[position]], texture2d<float> t [[texture(0)]]) { return t.read(uint2(p.xy)); }\n";
+            "struct wd_pb_v { float4 p [[position]]; float2 uv; };\n"
+            "vertex wd_pb_v wd_pb_vs(uint id [[vertex_id]]) { float2 q = float2(id == 1 ? 3.f : -1.f, id == 2 ? 3.f : -1.f); wd_pb_v o; o.p = float4(q, 0.f, 1.f); o.uv = float2(q.x * .5f + .5f, .5f - q.y * .5f); return o; }\n"
+            "fragment float4 wd_pb_fs(wd_pb_v i [[stage_in]], texture2d<float> t [[texture(0)]]) { uint2 s = uint2(t.get_width(), t.get_height()); return t.read(min(uint2(i.uv * float2(s)), s - 1)); }\n";
         NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(src) options:nil error:&e];
         vf = [lib newFunctionWithName:@"wd_pb_vs"]; ff = [lib newFunctionWithName:@"wd_pb_fs"];
         tab = vf && ff ? rec_table(tab_new(0, 1, 0, &e)) : nil;

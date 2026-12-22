@@ -746,6 +746,8 @@ static void wd_dispatch(NvShader *cs, uint32_t *gx, uint32_t *gy, int indirect) 
 }
 static uint64_t g_wd_pb_frame = ~0ull, g_wd_pb_src, g_wd_pb_dst;
 static __strong id<MTLTexture> g_wd_pb_sm;
+// Snapshot target and source hold the same canvas (t_nvn_wdpreblit): canvas units, not storage, since internal resolution scales one and not the other
+static int wd_pb_same_canvas(id<MTLTexture> a, id<MTLTexture> b) { return rs_cw(a) == rs_cw(b) && rs_ch(a) == rs_ch(b); }
 static void wd_draw(NvProg *pr) {
     if (__builtin_expect(g_wd_prof < 0, 0)) g_wd_prof = getenv("S2A_WIDEN_PROF") != NULL;
     pthread_mutex_lock(&g_wd_mu);
@@ -879,7 +881,9 @@ static void wd_draw_(NvProg *pr) {
         (g_wd_pb_frame != g_wd_frame || g_wd_pb_dst != c0->serial || g_wd_pb_src != txt[0].serial)) {
         if (!c0m_ok) { c0m = tex_mtl(c0); c0m_ok = 1; }
         id<MTLTexture> sm = tex_mtl(&txt[0]);
-        if (c0m && sm && c0m != sm && c0m.width == sm.width && c0m.height == sm.height &&
+        // Same canvas, compared in canvas units (rs_cw / rs_ch): internal resolution scales the swapchain target and not the snapshot source, so their storages differ
+        //   (1920×1350 vs 1280×900) and a storage-size check never seeded the overhang rows (12-23 Frostpunk day 16: black band over the top HUD, cf9d66ba3e69eac8 reads them)
+        if (c0m && sm && c0m != sm && wd_pb_same_canvas(c0m, sm) &&
             c0m.textureType == MTLTextureType2D && sm.textureType == MTLTextureType2D &&
             c0m.sampleCount == 1 && sm.sampleCount == 1 && (rs_ch(c0m) > c0->d.height || rs_cw(c0m) > c0->d.width)) {
             g_wd_pb_frame = g_wd_frame; g_wd_pb_dst = c0->serial; g_wd_pb_src = txt[0].serial;
