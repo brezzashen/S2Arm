@@ -35547,3 +35547,4 @@ step	264867feb1e4cf12	579a14b5ebaf1673	0	Ampere REDUX / MATCH / HMMA / LDSM / MO
 release	0.8.4	579a14b5ebaf1673
 step	579a14b5ebaf1673	75e958ddaddc918b	1	BGRA8 家族存储图像按 RGBA8 视图访问（#2662，#3359 接手）：翻译器新增 TextureFormat.Bgra8Unorm 与可选查询 QueryS2AStorageImageFormat（缺省 Unknown，只有安卓直连 DirectGpuAccessor 对 BGRA8 家族事实答 Bgra8Unorm），存储图像声明 Rgba8、imageLoad 后 / imageStore 前互换 R/B。苹果侧 1 款 11521 键新旧各翻一遍（xlate_affected_gen，比的是 Metal 产物），变了 0 键；安卓 SPIR-V 端没扫（工具只比 Metal），安卓影响靠 DirectCompiler 用例、t_nvn_replay、Vulkan 层用例与作者 Adreno 730 真机字节序验证
 step	75e958ddaddc918b	360eb36b6caee56f	1	直连编译 SPIR-V 生成池扩至 8、复用反射 / 档案 / NativeAOT 输入缓冲（#3369 接手）：只改生成调度与缓冲复用，不改译出内容。苹果侧 1 款 11521 键新旧各翻一遍（xlate_affected_gen，比的是 Metal 产物），变了 0 键；安卓 SPIR-V 端没扫（工具只比 Metal），安卓侧靠 DirectCompiler 用例
+step	360eb36b6caee56f	0633b1af530b8d3b	1	宽屏几何求值 SpirvPosSlice.Eval 多出 y 轴 NDC 范围（冰汽时代竖向半屏界面快照判 CenterNative）：只改宽屏核心的几何求值，不改译出内容。苹果侧 1 款 5798 键新旧各翻一遍（xlate_affected_gen，比的是 Metal 产物），变了 0 键；安卓 SPIR-V 端没扫（工具只比 Metal）
