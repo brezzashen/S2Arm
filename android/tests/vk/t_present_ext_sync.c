@@ -5,6 +5,9 @@
 //     （判据：合成段栅栏被后端等到成功，且本夹具故意把这次等待拖慢 150 ms，没等就回 -1 必定抓得到）。
 //   等待方向：同步 fd 导入不了（没有扩展 / 这一次导入失败）时，提交合成段之前必须在主机上等到它发出
 //     （判据：合成段的 vkQueueSubmit 时刻不早于另一线程 150 ms 后写管道让 fd 可读的时刻）。
+// 导出成功对照：VK_KHR_external_semaphore_fd 约定 SYNC_FD 的 -1 是「已发出」的特殊值，也是 VK_SUCCESS：lavapipe 在无
+//   /dev/udmabuf 的机器（CI runner）上 caps.native_fence_fd=0，vkGetSemaphoreFdKHR 就回 VK_SUCCESS + fd=-1；
+//   有 /dev/udmabuf 时回真 fd。夹具按驱动实际返回值分支：真 fd 要求 poll 到可读，-1 要求后端照常回 -1。
 // 源图用普通贴图：外部队列族取得 / 交还只在导入原生缓冲时做，Linux 上没有那种缓冲，这里只核同步次序。
 #include "nvn_backend.h"
 #include "vk_die.h"
@@ -79,13 +82,21 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkWaitForFences(VkDevice d, uint32_t n, co
 static int fail_import, fail_export;
 static PFN_vkImportSemaphoreFdKHR real_import;
 static PFN_vkGetSemaphoreFdKHR real_get;
+static VkResult last_get_result;
+static int last_get_fd;
 static VKAPI_ATTR VkResult VKAPI_CALL fake_import(VkDevice d, const VkImportSemaphoreFdInfoKHR *i) {
     if (fail_import || !real_import) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     return real_import(d, i);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL fake_get(VkDevice d, const VkSemaphoreGetFdInfoKHR *i, int *fd) {
-    if (fail_export || !real_get) return VK_ERROR_TOO_MANY_OBJECTS;
-    return real_get(d, i, fd);
+    if (fail_export || !real_get) {
+        last_get_result = VK_ERROR_TOO_MANY_OBJECTS; last_get_fd = -2;
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    }
+    const VkResult r = real_get(d, i, fd);
+    last_get_result = r;
+    last_get_fd = r == VK_SUCCESS ? *fd : -2;
+    return r;
 }
 extern __typeof__(vkGetDeviceProcAddr) __real_vkGetDeviceProcAddr;
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice d, const char *name) {
@@ -170,11 +181,17 @@ int main(void) {
     done_case(s, "done-no-extension");
     if (has_fd) {
         device.external_semaphore_fd_enabled = 1;
-        const int fd = one_frame(s, -1, 1);   // 对照：能导出时拿到真 fd，且它会发出
-        struct pollfd pf = {fd, POLLIN, 0};
-        const int fired = fd >= 0 && poll(&pf, 1, 5000) == 1;
-        char d[64]; snprintf(d, sizeof d, "done_fd_valid=%d fired=%d", fd >= 0, fired);
-        result("done-exported", fired, d);
+        last_get_result = VK_ERROR_UNKNOWN; last_get_fd = -2;
+        const int fd = one_frame(s, -1, 1);   // 对照：能导出时拿到真 fd（或规范 -1 = 已发出）
+        if (last_get_result == VK_SUCCESS && last_get_fd == -1) {
+            char d[96]; snprintf(d, sizeof d, "done_fd=%d sync_fd_already_signaled=1", fd);
+            result("done-exported", fd == -1, d);
+        } else {
+            struct pollfd pf = {fd, POLLIN, 0};
+            const int fired = fd >= 0 && poll(&pf, 1, 5000) == 1;
+            char d[96]; snprintf(d, sizeof d, "done_fd_valid=%d fired=%d", fd >= 0, fired);
+            result("done-exported", fired, d);
+        }
         if (fd >= 0) close(fd);
         fail_export = 1; done_case(s, "done-export-fails"); fail_export = 0;
     }
