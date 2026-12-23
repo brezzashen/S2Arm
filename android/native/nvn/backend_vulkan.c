@@ -185,15 +185,6 @@ static void pd_frag_clear(VkCommandBuffer cb) { const int i = pd_slot(cb); if (i
 #include "nvn_vk_memacct.h"
 #include "backend_vulkan_memacct.inc"   // 设备显存账（诊断，常开）：从这里往下 vkFreeMemory 过账
 // 宿主后端夹具可能不链回放布局；缺来源时能力关闭并明确报原因。
-// 弱链接[androiddraw]：nvn_deswizzle_geom
-// 弱链接[androiddraw]：nvn_deswizzle
-// 弱链接[androiddraw]：nvn_bl_offset
-// 弱链接[androiddraw]：nvn_tex_layout
-// 弱链接[androiddraw]：nvn_tex_level_offset
-// 弱链接[androiddraw]：nvn_tex_level_gobs
-// 弱链接[androiddraw]：nvn_gob_switch2
-// 弱链接[androiddraw]：s2a_fatal_note
-// 弱链接[androiddraw]：s2a_fatal_note_blob
 extern void nvn_tex_layout(const nvn_texdesc *, nvn_texlayout *) __attribute__((weak));
 extern int nvn_deswizzle_geom(const nvn_texdesc *, unsigned, unsigned, uint32_t *, uint32_t *, uint32_t *, uint64_t *, unsigned *, unsigned *, uint32_t *) __attribute__((weak));
 extern int nvn_deswizzle(const nvn_texdesc *, unsigned, unsigned, const void *, void *, size_t) __attribute__((weak));
@@ -1812,7 +1803,6 @@ void nvn_gpu_seg_cost_take(uint64_t out[SEGC_DIAG_FIRST]);
 void nvn_gpu_seg_cost_take(uint64_t out[SEGC_DIAG_FIRST]) {
     for (int i = 0; i < SEGC_DIAG_FIRST; i++) out[i] = __atomic_exchange_n(&g_segc[i], 0, __ATOMIC_RELAXED);
 }
-// 弱链接[androiddraw]：nvn_vk_diag_longframe_take
 #include "backend_vulkan_diag.inc"
 static uint64_t now_ns(void);
 static void seg_kept_cmds_note_locked(void);
@@ -10251,7 +10241,17 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         destroy_pipe_objects(p);
         return bad;
     }
-    int logic_enabled = d->color.logic_op != NVN_LOGIC_OP_COPY;
+    // 逻辑运算只作用于写了分量的整数 / 定点（UNORM、SNORM）目标，浮点、sRGB 目标原样通过（Vulkan 与 NVN 同规则）。
+    //   一个这样的目标都没有（零颜色附件、只写深度、写掩码全 0、只挂浮点 / sRGB）时开不开结果相同：不开，
+    //   设备没有 logicOp 也照建。混合仍按「请求了逻辑运算」整条关掉（logic_req），与开着逻辑运算时一致。
+    const int logic_req = d->color.logic_op != NVN_LOGIC_OP_COPY;
+    int logic_enabled = 0;
+    for (uint32_t i = 0; logic_req && !logic_enabled && i < 8; i++) {
+        nvn_fmt_info lfi;
+        if (d->cfmt[i] && ((d->chmask.mask >> (i * 4)) & 0xF) &&
+            (!nvn_fmt_info_of(d->cfmt[i], &lfi) || (lfi.kind != NVN_FMT_FLOAT && !lfi.srgb)))
+            logic_enabled = 1;   // 认不出的格式按受影响算
+    }
     if (logic_enabled && !g.dev->core_features.logicOp) {
         nvn_gpu_rc bad = fail(err, NVN_GPU_E_UNSUPPORTED, "逻辑操作 %u：设备未启用 logicOp", d->color.logic_op);
         destroy_pipe_objects(p);
@@ -10265,7 +10265,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         if (!d->cfmt[i]) { ncb++; continue; }   // 空槽：占一个位置，不混合、不写
         // 整数格式的目标从不混合（硬件忽略它的混合状态；Vulkan 上整数附件开混合非法）
         nvn_fmt_info cfi; int is_int = nvn_fmt_info_of(d->cfmt[i], &cfi) && (cfi.kind == NVN_FMT_UINT || cfi.kind == NVN_FMT_SINT);
-        if (!logic_enabled && ((d->color.blend_en >> i) & 1u) && !is_int) {
+        if (!logic_req && ((d->color.blend_en >> i) & 1u) && !is_int) {
             const blend_st *b = &d->blend[i];
             if (b->adv_mode) {
                 nvn_gpu_rc bad = fail(err, NVN_GPU_E_UNSUPPORTED, "高级混合（adv_mode）：本段未实现（target %u）", i);
@@ -10864,7 +10864,7 @@ int nvn_gpu_pipe_lookup(const nvn_gpu_pipe_desc *d, nvn_gpu_pipe *out) {
 // 非阻塞驱动缓存探测（VK_EXT_pipeline_creation_cache_control）：内存管线表未命中时，以
 // VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT 探测盘上/驱动 VkPipelineCache。
 // 命中 → 零编译装入缓存并返回 1（前台零跳笔/零唤醒后台）；未命中 → 驱动在编译前立即回 VK_PIPELINE_COMPILE_REQUIRED，返回 0 交后台。
-// 弱链接[androiddraw]：nvk_pipe_warm_miss_key（独立后端夹具可不链预热清单）
+// 弱引用 nvk_pipe_warm_miss_key（独立后端夹具可不链预热清单）
 int nvk_pipe_warm_miss_key(const nvn_gpu_pipe_desc *, const uint8_t[32], uint64_t *) __attribute__((weak));
 int nvn_vk_pipe_try_cached(const nvn_gpu_pipe_desc *d, const uint8_t identity[32], nvn_gpu_pipe *out) {
     if (out) *out = NULL;
@@ -16454,7 +16454,7 @@ int nvn_gpu_clear_att_image(nvn_gpu_cmd ch, nvn_gpu_view vh, uint32_t aspects, c
     return 1;
 }
 
-// 整图清零（弱链接[replay]：nvn_gpu_tex_zero）：单条 vkCmdClearColorImage 清所有 mip 与层（含 3D 全部深度片），
+// 整图清零：单条 vkCmdClearColorImage 清所有 mip 与层（含 3D 全部深度片），
 // 消除多 mip/多层/3D/非附件首用贴图的 CPU calloc + 逐级逐层暂存上传；展开格式（如 RGB8→RGBA8 补 A=1）与压缩/深度/MSAA/通道内退回 CPU 路径。
 int nvn_gpu_tex_zero(nvn_gpu_cmd ch, nvn_gpu_tex th) {
     struct nvn_gpu_cmd_s *c = ch;

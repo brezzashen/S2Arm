@@ -144,6 +144,7 @@ hdr runtime/include/s2a_direct_prompt.h
 hdr runtime/include/s2a_docs.h
 hdr runtime/include/s2a_emul_ld.h
 hdr runtime/include/s2a_emul_st.h
+hdr runtime/include/s2a_funcstart.h
 hdr runtime/include/s2a_gfx_mode.h
 hdr runtime/include/s2a_home_quit.h
 hdr runtime/include/s2a_host_abi.h
@@ -156,6 +157,7 @@ hdr runtime/include/s2a_launch_ctx.h
 hdr runtime/include/s2a_loadprog.h
 hdr runtime/include/s2a_lowva.h
 hdr runtime/include/s2a_mac_focus.h
+hdr runtime/include/s2a_mono_wait.h
 hdr runtime/include/s2a_native.h
 hdr runtime/include/s2a_pad.h
 hdr runtime/include/s2a_pad_face.h

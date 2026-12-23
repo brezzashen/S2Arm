@@ -88,10 +88,15 @@ s2a_gate_step "$out/capacity-policy-test"
 s2a_gate_step "${CC:-cc}" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -I "$repo_dir/runtime/src" "$android_dir/tests/guest_gl_test.c" "$repo_dir/runtime/src/guest_gl.c" -o "$out/guest-gl-test"
 s2a_gate_step "$out/guest-gl-test" "$android_dir/tests/vk_guest_cases.tsv"
 # GLES 直通层装载入口（graphics/nvn/gfx/gles，安卓 / 鸿蒙共用；名字规则与空实现与苹果共用 gl_names.c）：假宿主 20 项，不要 GPU。
-#   EGL 层 / 差异层是弱引用，单测里不链 = 「没链」分支（ELF 弱未定义为 0；macOS 链接器要放行，参数按 gles_entry.c 的「弱链接[glestest]」登记取）
-gles_undef=(); [ "$(uname)" = Darwin ] && read -r -a gles_undef <<< "$(python3 "$repo_dir/tools/weak_link_decl.py" flags glestest)"   # 放行参数只从源码登记取（tools/weak_link_decl.py）
+#   EGL 层 / 差异层是弱引用，单测里不链 = 「没链」分支（ELF 弱未定义为 0；macOS 链接器要放行，参数按源码弱声明推出）
+gles_undef=(); [ "$(uname)" = Darwin ] && read -r -a gles_undef <<< "$(python3 "$repo_dir/tools/weak_link_decl.py" flags glestest)"   # 放行集由 tools/weak_link_decl.py 按源码弱声明推出
 s2a_gate_step "${CC:-cc}" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror "$repo_dir/graphics/nvn/gfx/gles/tests/t_gles_entry.c" "$repo_dir/graphics/nvn/gfx/gles/gles_entry.c" "$repo_dir/graphics/nvn/gfx/gl/gl_names.c" -lpthread "${gles_undef[@]}" -o "$out/gles-entry-test"
 s2a_gate_step "$out/gles-entry-test"
+# GLES 直通层 EGL 层（gles_egl.c：游戏面 pbuffer → 原生缓冲 → 上屏器外部图入口）：假 EGL / GLES / 上屏器，两档各跑一遍——
+#   有原生栅栏扩展（sync fd）与没有（退路：交出前 glFinish、复用前主机等完成 fd）
+s2a_gate_step "${CC:-cc}" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -I "$repo_dir/graphics/nvn/gfx/nvn" -I "$repo_dir/graphics/nvn/gfx/nvn/include" -I "$repo_dir/graphics/nvn/replay" "$repo_dir/graphics/nvn/gfx/gles/tests/t_gles_egl.c" "$repo_dir/graphics/nvn/gfx/gles/gles_egl.c" "$repo_dir/graphics/nvn/gfx/gles/gles_entry.c" "$repo_dir/graphics/nvn/gfx/gl/gl_names.c" -lpthread -lm "${gles_undef[@]}" -o "$out/gles-egl-test"
+s2a_gate_step "$out/gles-egl-test"
+s2a_gate_step "$out/gles-egl-test" nofence
 s2a_gate_step bash "$android_dir/tests/cf_dictionary_test.sh"
 # 模拟机型档（tests/vk/sim_tiers.sh）每次运行的独立检出：两份并行互不覆盖产物（不要 Vulkan）
 s2a_gate_step bash "$android_dir/tests/vk/sim_tree_test.sh"
@@ -140,13 +145,18 @@ s2a_gate_step bash "$android_dir/tests/nvk_shown_timing_test.sh"
 # WSI preTransform (4 corners x 4 orientations, scissor, selection, and shader parity).
 s2a_gate_step bash "$android_dir/tests/nvk_wsi_prerot_test.sh"
 # 上屏放大选择（android/tools/nvk_wsi_easu_select_test.sh：生产选择 / 合成函数原样抽出来编、Vulkan 命令用替身）：
-#   画质提升 → 模式（Bilinear / Nearest / Fsr / XEngine / 旧 S2A_HIGH_QUALITY）、FSR / XEngine 的回落与预旋转改走 EASU，带 8 个变异体负对照
+#   画质提升 → 模式（Bilinear / Nearest / Easu / Fsr / XEngine / 无效值）、FSR / XEngine 的回落与预旋转改走 EASU，带 8 个变异体负对照
 s2a_gate_step sh "$android_dir/tools/nvk_wsi_easu_select_test.sh"
 # 设备 / 实例扩展查询：枚举失败（能力未知、报红）与确实不支持分开；VK_INCOMPLETE 重取。
 s2a_gate_step bash "$android_dir/tests/vk_dev_ext_test.sh"
 # 支持范围下限：GPU 只支持 Vulkan 1.0（物理设备 apiVersion < 1.1）具名拒绝，原因短语与外壳 PlayerError 一致；3 个负对照。
 s2a_gate_step bash "$android_dir/tests/vk_api_floor_test.sh"
 s2a_gate_step bash "$android_dir/tests/npdm_selfcheck_test.sh"
+# 安卓 / 鸿蒙地址窗口保留（vawin_android.inc）：75 GiB 一次成、保留不到退 72 GiB、都不到不持有；整块在 2^39 以下、trim 后尾部按实际保留算。
+#   读 /proc/self/maps、macOS 不按提示地址放大块：只在 Linux 上跑，macOS 由 Linux 门禁执行
+if [ "$(uname -s)" = Linux ]; then
+    s2a_gate_step bash "$android_dir/tests/win_reserve_test.sh"
+fi
 # 整台设备能力形态档（#1749 只看能力）：每份设备档案（tests/devprofiles/*.json：Adreno、Mali、Vulkan 1.1 保守档）下各跑一遍建设备 /
 #   caps JSON / 几何着色器路径 / 数组层夹取缺省 / 设备事实落盘，生成的档案与档案文件逐字段比、再当形态档回读一遍；两台真机档另与
 #   devices/*.json 逐项比；「能力判断改坏」与「设备事实漏记」的负对照必须红在对应档（宿主 cc + 假驱动，约 12 秒）
@@ -235,6 +245,11 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/ThreadedRendererConfig.java" \
     "$android_dir/tests/ThreadedRendererConfigTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.ThreadedRendererConfigTest
+# 「画质提升」外壳逐档：选项 → S2A_SCALING_FILTER、旧高画质偏好迁移、六种语言文案与 iOS 同名项一致（#3413）
+s2a_gate_step javac -encoding UTF-8 -Xlint:all -Werror -d "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/ScalingFilter.java" \
+    "$android_dir/tests/ScalingFilterTest.java"
+s2a_gate_step java -cp "$out/java" org.s2arm.android.ScalingFilterTest "$android_dir/app/src/main/res" "$android_dir/../ios/l10n"
 # Exercise the production keyboard lifecycle against a controllable host UI.
 s2a_gate_step mkdir -p "$out/host-keyboard"
 s2a_gate_step javac -encoding UTF-8 -d "$out/host-keyboard" \
@@ -982,7 +997,7 @@ s2a_gate_step "$PY" "$android_dir/tests/direct_library_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/shader_pack_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/direct_qa_compare_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/mutex_timedlock_test.py"   # macOS 无 pthread_mutex_timedlock：可移植实现的超时 / 获锁 / 不空转
-s2a_gate_step bash "$android_dir/tests/mono_wait_test.sh"   # 等待按单调钟：墙钟前跳不提前醒（带负对照）+ 生产代码不按墙钟算截止时刻
+s2a_gate_step bash "$android_dir/tests/mono_wait_test.sh"   # 等待按单调钟：墙钟前跳不提前醒（带负对照）；源码扫描在 tests/wallclock_wait_lint_test.sh
 s2a_gate_step "$PY" "$android_dir/tests/vulkan_modules_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/filecopy_test.py"
 

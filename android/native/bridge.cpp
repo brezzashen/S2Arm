@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <unwind.h>
 #include <dlfcn.h>
+#include "../../runtime/include/s2a_funcstart.h"   // 越过最近有名符号时给真正所在的无符号函数（不然这一帧挂到前面那个导出名上）
 #include <sys/system_properties.h>
 #include <malloc.h>   // mallopt：:game 进程的堆分配器策略（JNI_OnLoad 前的 s2a_tune_heap_for_game）
 #ifndef M_CACHE_COUNT_MAX
@@ -1075,15 +1076,18 @@ Java_org_s2arm_android_NativeBridge_configureThreadedRenderer(JNIEnv *env, jclas
 #endif
 }
 
-// 玩家画质选项：宿主创建前设 S2A_HIGH_QUALITY（1 = 高画质，0 = 更省电），后端上屏读它决定是否走 EASU（调试开关 nvk_upscale 可覆盖）。
-//   玩家入口，发布包也认（不走 s2a_debug_entries_open）
+// 玩家「画质提升」：宿主创建前设 S2A_SCALING_FILTER（外壳每次起局都显式设，值见 ScalingFilter.java，四档同 iOS），
+//   后端上屏读它定放大模式（backend_vulkan_wsi.inc wsi_upscale_mode；调试开关 nvk_upscale 设了以它为准）。
+//   玩家入口，发布包也认（不走 s2a_debug_entries_open）；四档以外的值 EINVAL，不按标准处理。
 extern "C" JNIEXPORT jint JNICALL
-Java_org_s2arm_android_NativeBridge_configureHighQuality(JNIEnv *, jclass, jboolean on) {
+Java_org_s2arm_android_NativeBridge_configureScalingFilter(JNIEnv *env, jclass, jstring filter) {
 #ifdef S2A_ANDROID_GAME_RUNTIME
     if (g_game_host) return EBUSY;
-    return ::setenv("S2A_HIGH_QUALITY", on ? "1" : "0", 1) == 0 ? 0 : errno;
+    std::string value = jstring_or(env, filter, "");
+    if (value != "Bilinear" && value != "Nearest" && value != "Easu" && value != "Fsr") return EINVAL;
+    return ::setenv("S2A_SCALING_FILTER", value.c_str(), 1) == 0 ? 0 : errno;
 #else
-    (void)on;
+    (void)env; (void)filter;
     return ENOSYS;
 #endif
 }
@@ -1583,6 +1587,19 @@ extern "C" JNIEXPORT jint JNICALL
 Java_org_s2arm_android_NativeBridge_pollSaveAtomic(JNIEnv *, jclass) {
     return s2a_save_atomic_poll();
 }
+// 等手柄接回（#3180，共用 direct_prompt.c s2a_pad_wait_poll / s2a_pad_wait_cancel）：Java 侧游戏局里每 0.5 秒问一次，
+//   返回等待代号（0 = 没在等），out[0] / out[1] = 游戏要几只、现在连着几只；玩家点「取消」时按代号取消
+extern "C" JNIEXPORT jint JNICALL
+Java_org_s2arm_android_NativeBridge_pollPadWait(JNIEnv *env, jclass, jintArray out) {
+    int need = 0, have = 0;
+    const int generation = s2a_pad_wait_poll(&need, &have);
+    if (out && env->GetArrayLength(out) >= 2) { const jint v[2] = {need, have}; env->SetIntArrayRegion(out, 0, 2, v); }
+    return generation;
+}
+extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_cancelPadWait(JNIEnv *, jclass, jint generation) {
+    s2a_pad_wait_cancel(generation);
+}
 // 游玩时间落盘（共用 runtime/src/playtime.c，口径同 iOS app.m 的 10 秒心跳与进后台）：Java 侧游戏在前台时每 10 秒、
 //   onPause 与收局前各调一次；攒着不满 1 秒时内部空转。诊断目标不链 playtime.c，弱引用取不到就跳过。
 extern "C" int s2a_playtime_flush(void) __attribute__((weak));
@@ -1800,10 +1817,11 @@ static void s2a_log_exit(const char *why, int code) {
         // dladdr 只依赖动态符号表：即使 so 被 strip，也能看出这一帧属于哪个模块
         // （我们的 libs2arm_android.so / libart.so / libc.so / 驱动），从而判断是谁调的 exit。
         Dl_info di;
-        const char *mod = "?", *sym = "?";
+        const char *mod = "?", *sym = "?"; char fn[96];
         if (dladdr(u.p[i], &di) && di.dli_fname) {
             mod = di.dli_fname;
-            if (di.dli_sname) sym = di.dli_sname;
+            const char *nm = s2a_func_name(&di, (uintptr_t)u.p[i], fn, sizeof fn, nullptr);
+            if (nm) sym = nm;
         }
         len = snprintf(buf, sizeof buf, "#%02d %p %s %s\n", i, u.p[i], sym, mod);
         if (len > (int)sizeof buf - 1) len = (int)sizeof buf - 1;   // dladdr 的模块/符号名可能很长

@@ -74,9 +74,14 @@
     <string name="ldn_saved">Guardado. Cierra la app por completo y vuelve a abrirla para aplicarlo.</string>
     <string name="ldn_help">Todos los jugadores deben usar el mismo relé. Mantén la app del relé en primer plano. Usa una IPv4 accesible: pública, de LAN o de una VPN configurada aparte; no se incluye ninguna VPN. El puerto TCP fijo 30456 debe ser accesible. Al alojar, se escucha en todas las interfaces de red y se abre el puerto 30456 a los equipos que puedan alcanzarlo; úsalo solo en redes de confianza. El modo manual no descubre ni elige un relé. Tras cambiar algo, cierra la app por completo y vuelve a abrirla; al volver a un juego en marcha se mantienen sus ajustes anteriores.</string>
     <string name="fps_overlay_show">Mostrar indicador de rendimiento (elige los elementos abajo; FPS = envíos de fotogramas correctos)</string>
-    <string name="quality_high">Alta calidad</string>
-    <string name="quality_saver">Ahorro de batería</string>
-    <string name="quality_note">Alta calidad activa el escalado espacial adaptativo a los bordes y funciones similares para una imagen más nítida.</string>
+    <string name="scaling_filter">Calidad de imagen</string>
+    <string-array name="scaling_filter_labels">
+        <item>Estándar</item>
+        <item>Para juegos 2D</item>
+        <item>Escalado nítido</item>
+        <item>FSR</item>
+    </string-array>
+    <string name="scaling_filter_note">El escalado nítido y FSR añaden un poco de trabajo de GPU en cada fotograma, por lo que la tasa de fotogramas y el consumo de batería pueden verse ligeramente afectados.</string>
     <string name="fps_overlay_description">Envíos correctos de fotogramas del juego por segundo, no la frecuencia de actualización de la pantalla; la memoria de esta app, actualizada cada 5 segundos; la temperatura de la batería y el nivel de calor del sistema, actualizados cada segundo</string>
     <string name="fps_overlay_fps">%1$s FPS</string>
     <string name="fps_overlay_item_fps">FPS</string>
@@ -410,6 +415,9 @@
     <string name="dguard_copy">Copiar diagnóstico</string>
     <string name="dguard_go">Iniciar de todos modos</string>
     <string name="save_atomic_notice">Aviso sobre las partidas guardadas: este almacenamiento no puede guardar de forma segura; forzar el cierre mientras se guarda puede dejar una partida a medio escribir. Espera a que el juego termine de guardar antes de salir.</string>
+    <string name="pad_wait_title">Conecta los mandos</string>
+    <string name="pad_wait_body">El juego necesita %1$d mandos y hay %2$d conectados. Vuelve a conectar el mando que se desconectó y el juego continuará.</string>
+    <string name="pad_wait_cancel">Cancelar</string>
     <string name="keyboard_title">Introducir texto</string>
     <string name="keyboard_ok">Entendido</string>
     <string name="keyboard_cancel">Cancelar</string>

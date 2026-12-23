@@ -7,7 +7,7 @@ NVN_REPLAY_DIR := graphics/nvn/replay
 NVN_REPLAY_CORE := $(NVN_REPLAY_DIR)/rp_exec.c $(NVN_REPLAY_DIR)/rp_copy_t2b.c $(NVN_REPLAY_DIR)/rp_clear_tex.c $(NVN_REPLAY_DIR)/rp_draw_tex.c $(NVN_REPLAY_DIR)/rp_state.c $(NVN_REPLAY_DIR)/rp_entry.c $(NVN_REPLAY_DIR)/rp_res.c $(NVN_REPLAY_DIR)/rp_buf.c $(NVN_REPLAY_DIR)/rp_pass.c $(NVN_REPLAY_DIR)/rp_present.c $(NVN_REPLAY_DIR)/rp_draw.c $(NVN_REPLAY_DIR)/rp_split.c $(NVN_REPLAY_DIR)/nvn_unimpl.c \
   graphics/nvn/gfx/nvn/nvn_tex.c graphics/nvn/gfx/tex/nvn_deswizzle.c
 # 回放核心对平台 / 后端的可选件写的是弱引用（缺实现 = 地址为空、走不到调用）。ELF 链接器认未定义弱符号，苹果 ld 默认不认：
-#   逐个列名允许缺，不用 dynamic_lookup 一刀切——真漏掉的强符号照样链接红。放行清单只从源码登记生成（「// 弱链接[replay]：符号」，见 tools/weak_link_decl.py）
+#   逐个列名允许缺，不用 dynamic_lookup 一刀切——真漏掉的强符号照样链接红。放行清单按源码弱声明推出（tools/weak_link_decl.py；多放行的若被强引用而缺定义，同一单测的 Linux 链接照样红）
 ifeq ($(S2A_UNAME),Darwin)
 NVN_REPLAY_WEAK = $(shell S2A_GATE_STEP=0 python3 tools/weak_link_decl.py flags replay)   # 用到才求值（= 不是 :=）：本文件随 runtime 总 make 引入，iOS 出壳也会读到这行；立即求值会让出壳去扫安卓源码（壳输入表外 112 个文件）
 endif
@@ -167,7 +167,9 @@ native-test-lwb_readwait_default:
 	  $(CC) $$rw -DS2A_TEST_ANDROID_SPLIT -DT_EXPECT_READWAIT=128 -o $(BUILD)/tests/t_lwb_readwait_default_128 graphics/nvn/tests/t_lwb_readwait_default.c && $(BUILD)/tests/t_lwb_readwait_default_128 || { echo '【红】readwait 缺省：非安卓应为 0、安卓应为 128'; exit 1; }; \
 	  echo '【负对照开始】readwait 缺省期望写反'; \
 	  if $(CC) $$rw -DT_EXPECT_READWAIT=128 -fsyntax-only graphics/nvn/tests/t_lwb_readwait_default.c 2>/dev/null; then echo '【红】负对照没红：非安卓期望写成 128 也编过了'; exit 1; fi; \
-	  echo '【负对照结束】期望写反编不过（应有的红）'; echo '✓ t_lwb_readwait_default：缺省 非安卓 0 / 安卓 128'
+	  echo '【负对照结束】期望写反编不过（应有的红）'; \
+	  $(CC) $$rw -DNVK_LWB_READWAIT_DEFAULT=128 -DT_EXPECT_READWAIT=128 -fsyntax-only graphics/nvn/tests/t_lwb_readwait_default.c || { echo '【红】readwait 缺省：平台构建定的 128 没生效'; exit 1; }; \
+	  echo '✓ t_lwb_readwait_default：缺省 非安卓 0 / 安卓 128；平台构建可覆盖'
 TEST_TARGETS += native-test-lwb_readwait_default
 
 # native-test-nvn_res：资源池与绑定构造的省重（贴图内容纪元 / 整组绑定沿用 / 驱动段暂存按内容命中 / 换管线按布局立脏）。

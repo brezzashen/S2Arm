@@ -21,6 +21,7 @@ cp "$H/graphics/nvn/tools/romfs_list.py" $T/repo/graphics/nvn/tools/
 mkdir -p "$T/repo/tools"; cp "$H/tools/pool_workers.py" "$H/tools/progress.py" "$T/repo/tools/"   # romfs_list / pak_crypto 经它取核数（#1332：核数唯一来源）
 cp "$H/graphics/nvn/tools/gfx_api.py" $T/repo/graphics/nvn/tools/
 cp "$H/graphics/tools/shbake/ue3pkg.py" $T/repo/graphics/tools/shbake/   # 判本款有没有按块 Oodle 压缩的 UE3 式包（有才并进键，12-17 #3288）
+cp "$H/graphics/tools/shbake/frostbite_cas.py" $T/repo/graphics/tools/shbake/   # 判本款有没有带 Oodle 块的 Frostbite 数据卷（有才并进键，12-21 #3315）
 for f in translator/uepak.py translator/unityfs.py graphics/nvn/games/game.py graphics/nvn/tools/nso_syms.py graphics/nvn/tools/nso_image.py graphics/nvn/tools/lz4blk.py; do echo x > $T/repo/$f; done   # 只进键，假抽取器不导入
 # 假抽取器：记一行「工具 J DM_GAME DM_UE_SHADERS」（另记一行「splitcap DM_GLSLC_CAPTURE」），出最小产物；FAKE_FAIL=split 时 shader_split 失败；
 #   FAKE_FAIL=zero：shader_split 照常退 0、打运行时 GLSLC 的红行、表里 0 行，S2Arm 抽取 rows.tsv 只有表头（两边都 0 支）
@@ -90,7 +91,8 @@ ck "romfs 有 .pak → 先跑 ue_pak（$(tail -1 $c/extract/ue_pak.log 2>/dev/nu
 rin 'echo r3 > romfs/h'; b=$(cur); o=$(FAKE_FAIL=split S 2>&1); r=$?
 # 10-26 空洞骑士：只给直连用的直连抽取抽不出 → 退出 3（refresh 据此只出通用包），红行「直连库失败：」带切分器的原因
 ck "直连抽取失败 → 照常提交（11-05 运行时现编兜底）：退出 0（rc=${r}）、现行换新、extract/direct_gap.txt 带原因、【黄】抽取缺口、日志副本在 .failed/（$(echo "$o" | grep -a 抽取缺口 | cut -c1-90)）" '[ $r = 0 ] && [ "$(cur)" != "$b" ] && grep -q "直连库失败：直连抽取失败（Data/x: Unity serialized fi" "$(cur)/extract/direct_gap.txt" && [[ "$o" == *"【黄】acnh 抽取缺口：直连库失败：直连抽取失败"* ]] && [ -f $T/roots/.failed/acnh_extract.log ]'
-ck "直连抽取失败：degrade.extract.tsv 记 offline_zero 1、带玩家提示（实得 $(grep -v '^#' $(cur)/degrade.extract.tsv 2> /dev/null | cut -f1-4 | tr '\n\t' '; ' | cut -c1-80)）" '[ "$(grep -v "^#" $(cur)/degrade.extract.tsv | cut -f2,3 | tr "\n\t" "; ")" = "offline_zero 1;" ] && grep -q "第一次进新场景会卡一下" $(cur)/degrade.extract.tsv'
+# 12-21：这条是工具出错（下一条核 direct_gap.tool）→ 降级表记 tool_error（出包入口据此整单退 5、内部按失败计），玩家提示是普通一句、不说失败；说明列「直连库工具出错：原因」
+ck "直连抽取工具出错：degrade.extract.tsv 记 tool_error 1、玩家提示「包已出好，可以玩…」、说明「直连库工具出错：<原因>」（实得 $(grep -v '^#' $(cur)/degrade.extract.tsv 2> /dev/null | cut -f2-5 | tr '\n\t' '; ' | cut -c1-160)）" '[ "$(grep -v "^#" $(cur)/degrade.extract.tsv | cut -f2,3 | tr "\n\t" "; ")" = "tool_error 1;" ] && [ "$(grep -v "^#" $(cur)/degrade.extract.tsv | cut -f4)" = "包已出好，可以玩；部分画面首次出现时可能卡一下，已自动记进诊断" ] && grep -v "^#" $(cur)/degrade.extract.tsv | cut -f5 | grep -q "^直连库工具出错：直连抽取失败（Data/x: Unity serialized fi"'
 ck "12-10 直连抽取进程出错（extract.py 退 4）→ 另留 extract/direct_gap.tool 标记（安卓直连库阶段据此报红）" '[ -e "$(cur)/extract/direct_gap.tool" ]'
 rin 'echo r3b > romfs/h2'; b=$(cur); o=$(FAKE_FAIL=s2x S 2>&1); r=$?   # 上一条照常提交了：换输入让这条真去重抽
 c=$(cur)
@@ -102,6 +104,7 @@ ck "S2Arm 抽取收尾出错：🟡 行与降级表写「缺 112 支」和原因
 rin 'rm -f romfs/x.pak'; b=$(cur); h0=$(grep -c ^host $T/calls); o=$(FAKE_FAIL=zero S 2>&1); r=$?
 ck "两边抽取 0 支 → 照常提交：退出 0（rc=${r}）、现行换新、direct_gap.txt 写「直连抽取 0 支着色器」带切分器红行（$(cat "$(cur)/extract/direct_gap.txt" 2> /dev/null | cut -c1-120)）" '[ $r = 0 ] && [ "$(cur)" != "$b" ] && grep -q "直连库失败：直连抽取 0 支着色器（缺口：" "$(cur)/extract/direct_gap.txt" && [[ "$o" == *"【黄】acnh 抽取缺口：直连库失败：直连抽取 0 支着色器"* ]]'
 ck "12-10 两边抽取 0 支是合法缺口 → 不留 direct_gap.tool" '[ ! -e "$(cur)/extract/direct_gap.tool" ]'
+ck "12-21 合法缺口照旧记 offline_zero 1（保持黄、不算工具出错），提示照旧「第一次进新场景会卡一下」（实得 $(grep -v '^#' $(cur)/degrade.extract.tsv 2> /dev/null | cut -f2,3 | tr '\n\t' '; ')）" '[ "$(grep -v "^#" $(cur)/degrade.extract.tsv | cut -f2,3 | tr "\n\t" "; ")" = "offline_zero 1;" ] && grep -q "第一次进新场景会卡一下" $(cur)/degrade.extract.tsv'
 ck "没有 .pak、不需要离线编（--need no）→ 不编宿主、shader_split 不带 DM_GLSLC_CAPTURE（编宿主 $h0 → $(grep -c ^host $T/calls) 次、$(grep ^splitcap $T/calls | tail -1)）" '[ "$(grep -c ^host $T/calls)" = "$h0" ] && [ "$(grep ^splitcap $T/calls | tail -1)" = "splitcap -" ]'
 rin 'echo r4 > romfs/i'; o=$(FAKE_GLSLC=1 S 2>&1); r=$?; c=$(cur)
 ck "要离线编 → 先编宿主、glslc_offline 拿到 J（与 S2Arm 抽取并行时分到 6 − 3 = 3）与产物根、shader_split 拿到 DM_GLSLC_CAPTURE=extract/glslc_capture（rc=${r}，$(grep ^splitcap $T/calls | tail -1)；输出末尾 $(printf '%s' "$o" | tail -2 | tr '\n' ' ' | cut -c1-200)）" '[ $r = 0 ] && [ "$(grep -c ^host $T/calls)" = $((h0 + 1)) ] && grep "^glslc" $T/calls | tail -1 | grep -q "^glslc 3 " && grep ^splitcap $T/calls | tail -1 | grep -q "/extract/glslc_capture$" && [ -f $c/extract/glslc_capture/glslc_0.glslc ]'
@@ -369,6 +372,26 @@ n3=$(u3n S); o3=$(cat $T/u3.log)
 ck "⑯ 热出包：扫 0 次（${n3}）、判跳过" '[ "$n3" = 0 ] && [[ "$o3" == *现行已是抽取* ]]'
 kh=$(u3k > /dev/null; cut -f2 $KS); u3edit c; n4=$(u3k); kc2=$(cut -f2 $KS)
 ck "⑯ ue3pkg.py 一改，记录失效：再算扫 1 次（${n4}）、键变（$kh → ${kc2}）" '[ "$n4" = 1 ] && [ -n "$kh" ] && [ "$kh" != "$kc2" ]'
+# ⑰ 12-21 #3315：frostbite_cas.py 同 ue3pkg.py 只在本款 RomFS 真有带 Oodle 块的 Frostbite 数据卷时进键（期望按规则手写）；
+#   改 frostbite_cas.py = 末尾加一行注释再提交。夹具卷：开头裸数据 + 5 块，第 3 块载荷开头是 Oodle 块头（同 tests/host_decoder_test.py ⑯）
+fbedit() { echo "# $1" >> $T/repo/graphics/tools/shbake/frostbite_cas.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam "fb-$1"); }
+ke=$(kk); fbedit a; kf=$(kk)
+ck "⑰ 没有 Frostbite 数据卷的款：改 frostbite_cas.py 键不变（$ke → ${kf}）" '[ -n "$ke" ] && [ "$ke" = "$kf" ]'
+cat > $T/mkcas.py <<'PY'
+import struct, sys
+b = b'RIFF' + b'\x5a' * 0x40
+for i in range(5):
+    c = b'\x8c\x0c' + b'\x11' * 0x30 if i == 2 else bytes([i + 1]) * 0x100
+    b += struct.pack('>IBBH', 0x100, 0x19 if i == 2 else 0, 0x70, len(c)) + c
+open(sys.argv[1], 'wb').write(b)
+PY
+rin "mkdir -p romfs/Data/sb && python3 $T/mkcas.py romfs/Data/sb/cas_01.cas"
+kg=$(kk); fbedit b; kh2=$(kk)
+ck "⑰ 有带 Oodle 块的 Frostbite 数据卷的款：改 frostbite_cas.py 键变（$kg → ${kh2}）" '[ -n "$kg" ] && [ -n "$kh2" ] && [ "$kh2" != "$kg" ]'
+cp $T/repo/graphics/tools/shbake/frostbite_cas.py $T/fbcas.keep; echo 'raise SystemExit(2)' > $T/repo/graphics/tools/shbake/frostbite_cas.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam fb-bad)
+o=$(S 2>&1); r=$?
+ck "⑰ 判不了（frostbite_cas.py need 退 2）→ 报红退出（rc=${r}），不当没有" '[ $r != 0 ] && [[ "$o" == *判\ Frostbite\ 数据卷失败* ]]'
+cp $T/fbcas.keep $T/repo/graphics/tools/shbake/frostbite_cas.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam fb-back)
 [ -n "${KEEP:-}" ] || _root_rm $T   # 现行 RomFS 存储整棵只读，裸 rm -rf 删不掉（pack/roots.sh）
 # 「抽取代码键里的文件都在仓库里」由 tests/stage_keys_test.sh ① 核（表里每个文件都在 HEAD）。这里原有一项按 KF="…" 切清单，
 #   10-26 键改由 pack/stage_inputs/extract.tsv 声明后脚本里不再有 KF，切到空清单、缺件判空照绿，空转两个月（12-21 删）
